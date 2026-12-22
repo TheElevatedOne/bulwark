@@ -4,3 +4,6 @@
 #   sudo cp 70-bulwark.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3537", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", TAG+="uaccess"
+
+# The 2.4 GHz dongle additionally needs bulwark-dongle-guard.service (root), which reserves the dongle's USB port so
+# that xone-wired never binds its app mode: packaging/install-dongle-guard.sh

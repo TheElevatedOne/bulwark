@@ -1,0 +1,62 @@
+#compdef bulwark-cli
+# zsh completion for bulwark-cli
+
+_bulwark_cli_devices() {
+    local -a devs
+    devs=(${(f)"$(bulwark-cli list 2>/dev/null | awk '/^[0-9]/{print $1}')"})
+    _describe 'USB bus path' devs
+}
+
+_bulwark_cli() {
+    local -a cmds
+    cmds=(
+        'list:list GameSir USB devices and their mode'
+        'models:print the known device table'
+        'xinput-mode:ask the controller to leave app mode'
+        'app-mode:switch a controller in XInput mode to GIP app mode'
+        'info:firmware version, active profile'
+        'profile-index:show or switch the active profile (1-4)'
+        'profile:read, back up, restore or write a profile slot'
+        'light:the light region and dock settings'
+        'codec:offline profile image decode/encode'
+        'read:raw range read'
+        'raw:send one GIP 0x0F payload'
+        'rumble:vibration test'
+        'sniff:print every frame the controller sends'
+        'dock:show or set the charging dock settings'
+        'calibrate:calibrate triggers, sticks or motion'
+        'bridge:virtual gamepad with paddles, M and Share'
+        'dongle-guard:root service for the 2.4 GHz dongle'
+        'batch:run several commands in one session'
+    )
+    _arguments -C \
+        '--sim[use the built-in simulated G7 Pro]' \
+        '--sim-pid[simulate another model]:product id (hex):' \
+        '--device[USB bus path from list]:path:_bulwark_cli_devices' \
+        '--allow-writes[allow commands that change the controller]' \
+        '--unverified-layout[allow profile writes with an unverified layout]' \
+        '--no-restore[do not knock the controller back into app mode]' \
+        '(-v --verbose)'{-v,--verbose}'[print every GIP frame]' \
+        '(- *)'{-h,--help}'[show help]' \
+        '(- *)'{-V,--version}'[show the version]' \
+        '1:command:->cmd' \
+        '*::arg:->args'
+    case $state in
+        cmd) _describe 'command' cmds ;;
+        args)
+            case $words[1] in
+                profile)
+                    case $CURRENT in
+                        2) _values 'action' dump image save restore write default check ;;
+                        3) if [[ $words[2] == check ]]; then _files; else _values 'slot' 1 2 3 4 5; fi ;;
+                        *) _files ;;
+                    esac ;;
+                light) if (( CURRENT == 2 )); then _values 'action' save restore; else _files; fi ;;
+                codec) if (( CURRENT == 2 )); then _values 'action' decode encode; else _files; fi ;;
+                profile-index) (( CURRENT == 2 )) && _values 'slot' 1 2 3 4 ;;
+                batch) _describe 'command' cmds ;;
+            esac ;;
+    esac
+}
+
+_bulwark_cli "$@"

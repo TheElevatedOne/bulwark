@@ -1,0 +1,419 @@
+//! Offline tests: framing, codecs, simulator, read-only guard. No hardware needed.
+
+use bulwark_core::codec::*;
+use bulwark_core::devices::Product;
+use bulwark_core::gip::{self, Frame, Sequencer};
+use bulwark_core::hex::from_hex;
+use bulwark_core::jsonx::{dump, json_eq, Json, JsonExt};
+use bulwark_core::names::{device_target_code, device_target_id};
+use bulwark_core::profile::*;
+use bulwark_core::protocol::*;
+use bulwark_core::{open_simulated_controller, Error};
+use serde_json::json;
+use std::cell::Cell;
+use std::rc::Rc;
+
+fn golden_path(name: &str) -> String {
+    format!("{}/../../tests/golden/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// tests/golden/<name>.hex holds the expected bytes as hex text ('#' starts a comment).
+fn golden(name: &str) -> Vec<u8> {
+    let text = std::fs::read_to_string(golden_path(&format!("{name}.hex"))).expect("golden file");
+    let all: String = text.lines().map(|l| l.split('#').next().unwrap_or("").to_string() + " ").collect();
+    from_hex(&all).expect("golden hex")
+}
+
+fn golden_json(name: &str) -> Json {
+    serde_json::from_str(&std::fs::read_to_string(golden_path(name)).unwrap()).unwrap()
+}
+
+fn assert_json(a: &Json, b: &Json) {
+    assert!(json_eq(a, b), "JSON differs:\n{}\n{}", dump(a), dump(b));
+}
+
+#[test]
+fn varint() {
+    for v in [0u32, 1, 0x3C, 0x7F, 0x80, 0x3FFF, 0x12345] {
+        let e = gip::encode_varint(v);
+        assert_eq!(gip::decode_varint(&e), Some((v, e.len())));
+    }
+    assert_eq!(gip::encode_varint(0x80), vec![0x80, 0x01]);
+}
+
+#[test]
+fn frames() {
+    let f = Frame::new(gip::VENDOR, 0x00, 1, vec![cmd::READ_PROFILE_INDEX]);
+    assert_eq!(gip::encode(&f), golden("read_profile_index"));
+    let d = gip::decode(&golden("read_profile_index")).unwrap();
+    assert!(d.id == 0x0F && d.sequence == 1 && d.payload == f.payload);
+
+    let r = Frame::new(gip::RUMBLE, 0x00, 7, build_rumble(10, 20, 128, 64, 500));
+    assert_eq!(gip::encode(&r), golden("rumble"));
+
+    let inp = Frame::new(gip::STATUS, gip::OPT_ACK | gip::OPT_INTERNAL, 9, vec![1, 2, 3, 4]);
+    let ack = gip::make_ack(&inp);
+    assert!(ack.id == gip::ACKNOWLEDGE && ack.sequence == 9 && ack.payload.len() == 9);
+    assert!(ack.payload[1] == gip::STATUS && ack.payload[3] == 4);
+
+    assert_eq!(gip::encode(&gip::make_power_on(1)), vec![0x05, 0x20, 0x01, 0x01, 0x00]);
+    assert!(gip::decode(&golden("read_profile_index")[..3]).is_none());
+
+    let mut s = Sequencer::default();
+    assert!(s.next(false) == 1 && s.next(false) == 2 && s.next(true) == 1);
+    for _ in 0..300 {
+        assert_ne!(s.next(false), 0);
+    }
+}
+
+#[test]
+fn builders() {
+    assert_eq!(build_read_range(region::LIGHT, 0x01F7, 1), golden("read_01f7"));
+    // Writes are zero padded to the full 60-byte payload, as Nexus sends them.
+    let w = build_write_range(3, 0x0137, &[0xAA, 0x55]);
+    assert_eq!((w.len(), &w[..7], w[7..].iter().all(|b| *b == 0)), (60, &[0x03, 0x03, 0x01, 0x37, 0x02, 0xAA, 0x55][..], true));
+    assert_eq!(from_hex("0x0F, 0x01 0b"), Some(vec![0x0F, 0x01, 0x0B]));
+    assert!(from_hex("zz").is_none());
+    let knock: Vec<u8> = knock_reports().concat();
+    assert_eq!(knock, golden("knock"));
+    let mut inp = vec![0u8; 14];
+    inp[0] = 0x10; // A
+    inp[6] = 0xFF;
+    inp[7] = 0x7F; // LX = 32767
+    let mut st = InputState::default();
+    assert!(parse_input_report(&inp, &mut st) && st.buttons == 0x10 && st.lx == 32767);
+}
+
+/// Requests and replies recorded from the real controller.
+#[test]
+fn captured_frames() {
+    let f = Frame::new(gip::VENDOR, 0x00, 3, build_read_range(region::profile(1), 0, CHUNK as u8));
+    assert_eq!(gip::encode(&f), golden("read_profile1_0000"));
+    let fv = gip::decode(&golden("reply_version")).unwrap();
+    assert!(fv.id == gip::VENDOR_REPLY && fv.payload.len() == REPLY_PAYLOAD);
+    assert_eq!(parse_version_reply(&fv.payload), "0251");
+    let fr = gip::decode(&golden("reply_read_profile1_0000")).unwrap();
+    let rr = parse_range_reply(&fr.payload).unwrap();
+    assert!(rr.region == 1 && rr.addr == 0 && rr.data.len() == CHUNK);
+    assert!(rr.data[0x20] == 0x4B && rr.data[0x23] == 0x4B); // motors at level 3
+}
+
+#[test]
+fn profile() {
+    let mut p = default_profile(Product::G7Pro);
+    assert!(normalize_profile(&mut p, Product::G7Pro).is_empty());
+    assert_eq!(p["BasicInfo"]["extend"]["stickResolution"], json!(4));
+    assert_eq!(p["KeyProfiles"]["FL1"]["key"]["mapKeys"][0], json!("FL1"));
+
+    let mut bad = p.clone();
+    *bad.at("BasicInfo").at("motor").at("leftMotor") = json!(9);
+    *bad.at("BasicInfo").at("ProfileName") = json!("x".repeat(40));
+    *bad.at("BasicInfo").at("motor").at("ltMotorForcibly") = json!(true);
+    *bad.at("BasicInfo").at("motor").at("ltMotorSync") = json!(true);
+    *bad.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["CIR", "SQU", "TRI", "CRO", "BOGUS"]);
+    *bad.at("Motion").at("Aim").at("activateBehavior") = json!(1);
+    *bad.at("Motion").at("Tilt").at("activateBehavior") = json!(2);
+    let notes = normalize_profile(&mut bad, Product::G7Pro);
+    assert!(!notes.is_empty());
+    assert_eq!(bad["BasicInfo"]["motor"]["leftMotor"], json!(4));
+    assert_eq!(bad["BasicInfo"]["ProfileName"].as_str().unwrap().len(), 32);
+    assert_eq!(bad["BasicInfo"]["motor"]["ltMotorSync"], json!(false));
+    assert_eq!(bad["KeyProfiles"]["CRO"]["key"]["mapKeys"].as_array().unwrap().len(), 1); // one target on the G7 Pro
+    assert_eq!(bad["Motion"]["Tilt"]["activateBehavior"], json!(0));
+
+    let wrapped = format!(r#"{{"ExportType":"x","Profile":{}}}"#, dump(&p));
+    assert_json(&import_profile(&wrapped).unwrap(), &p);
+    assert!(import_profile("{}").is_err());
+}
+
+#[test]
+fn codec() {
+    // The factory image decodes to the Nexus defaults (motors 3, trigger dead zones 5..95, sticks 10..100).
+    let factory = golden("profile_factory");
+    assert_eq!(factory.len(), PROFILE_BYTES);
+    assert_eq!(default_profile_image(Product::G7Pro), factory);
+    let p = decode_profile(&factory, Product::G7Pro).unwrap();
+    assert_json(&p, &default_profile(Product::G7Pro));
+
+    // Nexus' own profile 3 (export JSON + the bytes Nexus wrote): encoding the JSON onto the factory image gives
+    // Nexus' bytes, except the unmapped first byte of the 22 button/trigger records (0x0A factory, 00 Nexus).
+    let nexus_json = golden_json("profile3_nexus.json");
+    let nexus_image = golden("profile3_nexus");
+    let ours = encode_profile(&nexus_json, &factory);
+    let (mut differ, mut unmapped) = (0, 0);
+    for i in 0..PROFILE_BYTES {
+        if ours[i] == nexus_image[i] {
+            continue;
+        }
+        differ += 1;
+        let record0 = ((0x041..0x0CD).contains(&i) && (i - 0x041) % 7 == 0) || i == 0x0CD || i == 0x0E9;
+        if record0 && ours[i] == 0x0A && nexus_image[i] == 0x00 {
+            unmapped += 1;
+        }
+    }
+    // Nothing else differs: the gyro-orientation bytes (0x19E, 0x1C0) come out as Nexus writes them (02 = yaw).
+    assert_eq!((differ, unmapped), (22, 22));
+    assert!(ours[0x19E] == 2 && ours[0x1C0] == 2);
+
+    // A real image survives decode -> encode unchanged, and decodes to Nexus' JSON on every mapped field.
+    let from_image = decode_profile(&nexus_image, Product::G7Pro).unwrap();
+    assert_eq!(encode_profile(&from_image, &nexus_image), nexus_image);
+    assert_eq!(from_image["Motion"]["Tilt"]["triggerKey"], json!("Sta"));
+    assert_json(&from_image["Motion"]["Tilt"]["curve"], &nexus_json["Motion"]["Tilt"]["curve"]);
+    assert_eq!(from_image["Sticks"]["Left"]["advanceMap"]["wheelMapping"]["up"], json!("NC"));
+    assert_eq!(from_image["KeyProfiles"]["FL2"]["key"]["mapKeys"], json!(["FL2"]));
+    // Codes found on hardware: L2/R2 and the stick directions.
+    assert_eq!(device_target_code("L2"), Some(19));
+    assert_eq!(device_target_code("R2"), Some(20));
+    assert_eq!(device_target_code("LSUp"), Some(21));
+    assert_eq!(device_target_code("RSRight"), Some(28));
+    assert_eq!(device_target_id(23), Some("LSLeft"));
+    let mut ls_up = from_image.clone();
+    *ls_up.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["LSUp"]);
+    let e = encode_profile(&ls_up, &nexus_image);
+    assert!(e[0x07A] == 1 && e[0x07B] == 21);
+
+    // Name, motors and button mappings land on the captured offsets.
+    let mut q = p.clone();
+    *q.at("BasicInfo").at("ProfileName") = json!("Profile 2");
+    *q.at("BasicInfo").at("motor").at("leftMotor") = json!(4); // 0x64, as Nexus wrote
+    *q.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["CIR"]); // A -> B: 01 0A, as Nexus wrote
+    let out = encode_profile(&q, &factory);
+    assert!(&out[..9] == b"Profile 2" && out[9] == 0);
+    assert!(out[0x020] == 0x64 && out[0x07A] == 0x01 && out[0x07B] == 0x0A);
+    *q.at("BasicInfo").at("ProfileName") = json!("n".repeat(40)); // the name field is 32 bytes
+    let out = encode_profile(&q, &factory);
+    assert!(out[31] == b'n' && out[32] == 0x64);
+
+    // Writable: dead zones (with their curve table). Not writable: unmapped fields.
+    let mut r = p.clone();
+    *r.at("Sticks").at("Left").at("deadzone").at("beginDeadzone") = json!(28);
+    *r.at("BasicInfo").at("extend").at("xinputAbxyChange") = json!(true);
+    *r.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["KB_A"]);
+    *r.at("KeyProfiles").at("L2").at("hairTrigger").at("enabled") = json!(true);
+    let blocked = unwritable_changes(&p, &r);
+    assert_eq!(blocked, vec!["/BasicInfo/extend/xinputAbxyChange".to_string()]); // no byte known for it
+    let dz = encode_profile(&r, &factory);
+    assert!(dz[0x13F] == 28 && dz[0x148] == 0x00 && dz[0x14A] == 0x4E); // x = 255 (p - 28) / 72, clamped at 0
+
+    // Capture 2026-11-21: key codes, trigger vibration, hair trigger and report rate.
+    assert_eq!(device_target_code("KB_A"), Some(0x5C));
+    assert_eq!(device_target_code("KB_ESC"), Some(0x32));
+    assert_eq!(device_target_code("KB_SPACE"), Some(0x77));
+    assert_eq!(device_target_code("KB_LCTRL"), Some(0x74));
+    assert_eq!(device_target_code("KB_F1"), Some(0x33));
+    assert_eq!(device_target_code("KB_NUM_MIC_MUTE"), Some(0x9C));
+    assert_eq!(device_target_code("MS_LEFT_CLICK"), Some(0xC8));
+    assert_eq!(device_target_code("MS_WHEEL_UP"), Some(0xCD));
+    assert_eq!(device_target_id(0x5C), Some("KB_A"));
+    let mut t = p.clone();
+    *t.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["KB_SPACE"]);
+    *t.at("BasicInfo").at("motor").at("ltMotorSync") = json!(true);
+    *t.at("BasicInfo").at("motor").at("rtMotorForcibly") = json!(true);
+    *t.at("KeyProfiles").at("L2").at("hairTrigger").at("enabled") = json!(true);
+    *t.at("BasicInfo").at("extend").at("reportRate") = json!(2);
+    let ti = encode_profile(&t, &factory);
+    assert!(ti[0x07A] == 0x01 && ti[0x07B] == 0x77);
+    assert!(ti[0x024] == 0x02 && ti[0x025] == 0x01 && ti[0x0D8] == 0x81 && ti[0x030] == 0x02);
+    let tb = decode_profile(&ti, Product::G7Pro).unwrap();
+    assert_eq!(tb["KeyProfiles"]["CRO"]["key"]["mapKeys"], json!(["KB_SPACE"]));
+    assert_eq!(tb["BasicInfo"]["motor"]["ltMotorSync"], json!(true));
+    assert_eq!(tb["KeyProfiles"]["L2"]["hairTrigger"]["enabled"], json!(true));
+    assert_eq!(tb["BasicInfo"]["extend"]["reportRate"], json!(2));
+    assert!(unwritable_changes(&p, &t).is_empty());
+    let mut tg = p.clone();
+    *tg.at("KeyProfiles").at("FL1").at("key").at("toggleOnPress") = json!(true); // byte 6 of the record (0x0B6)
+    assert_eq!(encode_profile(&tg, &factory)[0x0B6], 0x01);
+    assert!(unwritable_changes(&p, &tg).is_empty());
+}
+
+#[test]
+fn simulator() {
+    let mut ctl = open_simulated_controller(false, 0x109B, false);
+    assert_eq!(ctl.info().product, Product::G7Pro);
+    assert_eq!(ctl.info().identity.pid, 0x109B);
+    assert_eq!(ctl.read_version().unwrap(), "0251");
+    assert_eq!(ctl.read_profile_index().unwrap(), Some(1));
+    ctl.switch_profile(3).unwrap();
+    assert_eq!(ctl.read_profile_index().unwrap(), Some(3));
+    assert!(matches!(ctl.switch_profile(5), Err(Error::Transport(_)))); // Nexus only switches 1..4
+    assert_eq!(ctl.read_range(region::LIGHT, 0x1F6, 1, None).unwrap(), vec![0x64]);
+    assert_eq!(ctl.read_light(None).unwrap().len(), LIGHT_BYTES);
+
+    let p = ctl.read_profile(2, None).unwrap();
+    assert_json(&p, &default_profile(Product::G7Pro));
+    let mut changed = p.clone();
+    *changed.at("BasicInfo").at("motor").at("leftMotor") = json!(0);
+    *changed.at("BasicInfo").at("ProfileName") = json!("FPS");
+    let mut progress_calls = 0;
+    ctl.write_profile(2, &changed, Some(&mut |_, _| progress_calls += 1)).unwrap();
+    // Small writes of the changed runs only; the first save also fills in what Nexus writes (curves, flags).
+    let sim = ctl.sim().unwrap();
+    assert!(!sim.write_log().is_empty() && progress_calls == sim.write_log().len());
+    assert!(sim.memory(2)[0x020] == 0x00 && &sim.memory(2)[..3] == b"FPS");
+    assert_json(&ctl.read_profile(2, None).unwrap(), &changed);
+    assert_json(&ctl.read_profile(1, None).unwrap(), &p);
+
+    let mut dz = changed.clone();
+    *dz.at("Sticks").at("Left").at("deadzone").at("beginDeadzone") = json!(20);
+    ctl.write_profile(2, &dz, None).unwrap();
+    assert_json(&ctl.read_profile(2, None).unwrap(), &dz);
+    assert_eq!(ctl.sim().unwrap().memory(2)[0x13F], 20);
+    let mut unmapped = dz.clone();
+    *unmapped.at("BasicInfo").at("extend").at("xinputAbxyChange") = json!(true);
+    assert!(ctl.write_profile(2, &unmapped, None).unwrap_err().is_refused());
+    assert!(ctl.write_profile(4, &changed, None).unwrap_err().is_refused()); // slot 4 was never read
+
+    // Unsolicited "profile changed" notification reaches the frame handler.
+    let notified = Rc::new(Cell::new(0));
+    let n2 = notified.clone();
+    ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
+        if f.id == gip::VENDOR_REPLY && f.payload.first() == Some(&cmd::NOTIFY) {
+            n2.set(n2.get() + 1);
+        }
+    })));
+    ctl.sim_mut().unwrap().press_profile_button(4);
+    ctl.pump(5).unwrap();
+    assert_eq!(notified.get(), 1);
+    assert_eq!(ctl.read_profile_index().unwrap(), Some(4));
+
+    let stream = Rc::new(Cell::new(0));
+    let s2 = stream.clone();
+    ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
+        if f.id == gip::VENDOR_REPLY && f.payload.first() == Some(&cmd::STREAM) {
+            s2.set(s2.get() + 1);
+        }
+    })));
+    ctl.start_stream().unwrap();
+    for _ in 0..20 {
+        ctl.pump(1).unwrap();
+    }
+    assert!(ctl.sim().unwrap().streaming() && stream.get() > 0);
+
+    ctl.rumble(0, 0, 200, 100, 300).unwrap();
+    let log = ctl.sim().unwrap().rumble_log();
+    assert!(log.len() == 1 && log[0][4] == 200 && log[0][6] == 30);
+}
+
+#[test]
+fn read_only() {
+    let mut ctl = open_simulated_controller(true, 0x109B, false);
+    assert!(ctl.info().read_only);
+    assert_eq!(ctl.read_profile_index().unwrap(), Some(1)); // queries pass
+    assert_eq!(ctl.read_version().unwrap(), "0251");
+    assert_json(&ctl.read_profile(1, None).unwrap(), &default_profile(Product::G7Pro));
+    ctl.start_stream().unwrap(); // F2 is allowed: it changes no setting
+    assert!(ctl.switch_profile(2).unwrap_err().is_refused());
+    assert!(ctl.write_profile(1, &default_profile(Product::G7Pro), None).unwrap_err().is_refused());
+    ctl.rumble(0, 0, 1, 1, 10).unwrap(); // vibration stores nothing, so read-only lets it through
+    assert!(ctl.post(gip::VENDOR, &[cmd::WRITE_RANGE, 0x20, 0, 0, 1, 0]).unwrap_err().is_refused());
+    assert!(ctl.post(gip::VENDOR, &[0x21]).unwrap_err().is_refused()); // never answered; maybe a commit
+    assert!(ctl.profile_writes_allowed().is_err_and(|w| !w.is_empty()));
+}
+
+#[test]
+fn input_simulation() {
+    let mut ctl = open_simulated_controller(false, 0x109B, true);
+    let inputs = Rc::new(Cell::new(0));
+    let i2 = inputs.clone();
+    ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
+        let mut s = InputState::default();
+        if f.id == gip::INPUT && parse_input_report(&f.payload, &mut s) {
+            i2.set(i2.get() + 1);
+        }
+    })));
+    ctl.pump(20).unwrap();
+    assert!(inputs.get() > 0);
+    assert_eq!(ctl.read_profile_index().unwrap(), Some(1)); // replies still found among input reports
+}
+
+#[test]
+fn golden_json_round_trip() {
+    // The decoded Nexus profile normalizes without notes (all values in range), like any Nexus export.
+    let mut j = golden_json("profile3_nexus.json");
+    let notes = normalize_profile(&mut j, Product::G7Pro);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// Settings capture 3 (2026-12-17): one labelled click in Nexus per write (settings3/all-replay.txt).
+#[test]
+fn settings_capture_3() {
+    let factory = golden("profile_factory");
+    let p = default_profile(Product::G7Pro);
+    let enc = |f: &dyn Fn(&mut Json)| {
+        let mut q = p.clone();
+        f(&mut q);
+        assert!(unwritable_changes(&p, &q).is_empty(), "{:?}", unwritable_changes(&p, &q));
+        let image = encode_profile(&q, &factory);
+        assert_json(&decode_profile(&image, Product::G7Pro).unwrap(), &q);
+        image
+    };
+    // "Swap Left Stick and D-pad" is one 2-byte write; "D-Pad Diagonal Lock" is the byte after it.
+    let b = enc(&|q| *q.at("BasicInfo").at("extend").at("swapLS2DPad") = json!(true));
+    assert_eq!(&b[0x02B..0x02E], [1, 1, 0]);
+    let b = enc(&|q| *q.at("BasicInfo").at("extend").at("dpadDiagonalLockEnable") = json!(true));
+    assert_eq!(&b[0x02B..0x02E], [0, 0, 1]);
+    // Joystick resolution: 12 bit (JSON 4) = 00, 11 = 01, 10 = 02, 8 bit (JSON 0, from the decrypted export) = 04.
+    for (json_value, byte) in [(4, 0u8), (3, 1), (2, 2), (0, 4)] {
+        let b = enc(&|q| *q.at("BasicInfo").at("extend").at("stickResolution") = json!(json_value));
+        assert_eq!(b[0x032], byte);
+    }
+    let b = enc(&|q| *q.at("BasicInfo").at("extend").at("reportRate") = json!(0)); // 250 Hz
+    assert_eq!(b[0x030], 0);
+    // Left stick block (right stick = + 0x20).
+    for (side, o) in [("Left", 0x13C), ("Right", 0x15C)] {
+        let b = enc(&|q| *q.at("Sticks").at(side).at("rawEnabled") = json!(true));
+        assert_eq!(b[o + 1], 1); // 0x13D: 00 circle, 01 raw
+        let b = enc(&|q| *q.at("Sticks").at(side).at("advanceMap").at("reverseHorizontal") = json!(true));
+        assert_eq!((b[o + 0x15], b[o + 0x16]), (1, 0)); // 0x151
+        let b = enc(&|q| *q.at("Sticks").at(side).at("advanceMap").at("reverseVertical") = json!(true));
+        assert_eq!((b[o + 0x15], b[o + 0x16]), (0, 1)); // 0x152
+        let b = enc(&|q| {
+            *q.at("Sticks").at(side).at("advanceMap").at("outputType") = json!(3); // direction buttons
+            *q.at("Sticks").at(side).at("advanceMap").at("cross") = json!(49); // overlap area
+        });
+        assert_eq!((b[o + 0x19], b[o + 0x1A]), (3, 0x31)); // 0x155, 0x156
+    }
+    // Motion flags: Aim invert Y 0x1B3 / yaw 0x1B4, Tilt invert X 0x1D4 / Y 0x1D5.
+    let b = enc(&|q| *q.at("Motion").at("Aim").at("advanceMap").at("reverseVertical") = json!(true));
+    assert_eq!(&b[0x1B2..0x1B5], [0, 1, 0]);
+    let b = enc(&|q| *q.at("Motion").at("Aim").at("advanceMap").at("reverseHorizontal_Yaw") = json!(true));
+    assert_eq!(&b[0x1B2..0x1B5], [0, 0, 1]);
+    let b = enc(&|q| *q.at("Motion").at("Tilt").at("advanceMap").at("reverseHorizontal") = json!(true));
+    assert_eq!(&b[0x1D4..0x1D7], [1, 0, 0]);
+    let b = enc(&|q| *q.at("Motion").at("Tilt").at("advanceMap").at("reverseVertical") = json!(true));
+    assert_eq!(&b[0x1D4..0x1D7], [0, 1, 0]);
+    // X-axis output mode = JSON orientation: yaw 02, roll 01, yaw + roll 03 (Nexus log pairs 2026-11-21 + click
+    // order). Tilt only has yaw / roll in Nexus.
+    for (json_value, byte) in [(0, 2u8), (1, 1), (2, 3)] {
+        let b = enc(&|q| *q.at("Motion").at("Aim").at("orientation") = json!(json_value));
+        assert_eq!(b[0x19E], byte);
+    }
+    let b = enc(&|q| *q.at("Motion").at("Tilt").at("orientation") = json!(1));
+    assert_eq!(b[0x1C0], 1);
+    // The two flags no click confirmed are decoded but refused on write, and so is Tilt with yaw + roll.
+    let mut q = p.clone();
+    *q.at("Motion").at("Aim").at("advanceMap").at("reverseHorizontal") = json!(true);
+    *q.at("Motion").at("Tilt").at("advanceMap").at("reverseHorizontal_Yaw") = json!(true);
+    *q.at("Motion").at("Tilt").at("orientation") = json!(2);
+    assert_eq!(unwritable_changes(&p, &q).len(), 3);
+    let mut image = factory.clone();
+    image[0x1B2] = 1;
+    image[0x1D6] = 1;
+    let d = decode_profile(&image, Product::G7Pro).unwrap();
+    assert_eq!(d["Motion"]["Aim"]["advanceMap"]["reverseHorizontal"], json!(true));
+    assert_eq!(d["Motion"]["Tilt"]["advanceMap"]["reverseHorizontal_Yaw"], json!(true));
+
+    // Button record of A (0x079): count + target at +1/+2, "continuous trigger" at +5; labelled target codes.
+    for (id, code) in [
+        ("Mute", 0xE6u8), ("Shift", 0xE7), ("Camera", 0x10), ("NC", 0xFF), ("MS_MID_CLICK", 0xC9),
+        ("MS_RIGHT_CLICK", 0xCA), ("MS_BUTTON4", 0xCC), ("MS_BUTTON5", 0xCB), ("MS_WHEEL_DOWN", 0xCE), ("CRO", 0x09),
+    ] {
+        assert_eq!(device_target_code(id), Some(code));
+        assert_eq!(device_target_id(code), Some(id));
+        let b = enc(&|q| *q.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!([id]));
+        assert_eq!((b[0x07A], b[0x07B]), (1, code));
+    }
+    let b = enc(&|q| *q.at("KeyProfiles").at("CRO").at("key").at("toggleOnPress") = json!(true));
+    assert_eq!(b[0x07E], 1);
+}

@@ -1,0 +1,14 @@
+#compdef bulwark
+# zsh completion for bulwark (GUI)
+_arguments \
+    '--dry-run[use a simulated G7 Pro]' \
+    '--sim-pid[simulate another model]:product id (hex):' \
+    '--read-only[never send commands that change the controller]' \
+    '--allow-writes[allow commands that change a real controller]' \
+    '--unverified-layout[use the unverified byte layout on real hardware]' \
+    '--page[open on a page]:page:(overview buttons sticks motion triggers vibration test)' \
+    '--screenshot[render the window to a PNG and quit]:file:_files -g "*.png"' \
+    '--render-art[draw only the controller illustration]:file:_files -g "*.png"' \
+    '--self-test[exercise the GUI against the simulator]' \
+    '(- *)'{-h,--help}'[show help]' \
+    '(- *)'{-V,--version}'[show the version]'

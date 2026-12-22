@@ -767,9 +767,9 @@ exports (`~/gsn-capture/decrypted/`, not in git) gave JSON/byte pairs for the sa
 | 0x030 | 1 | ? (01; maybe reportRate) | not mapped |
 | 0x041 | 7×20 | buttons in Nexus order Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2, FR1, FR2: `[?][count][t1][t2][t3][?][?]` | first byte 0A factory / 00 after a Nexus save, exported as turbo 0 both times: not mapped |
 | 0x0CD / 0x0E9 | 28 | L2 / R2: `[?][01][dz b e ab ae][5×?][hair mode-if-on, begin, end][01 type curvature][??][4 points][?]` | hair "enabled" not readable (factory 01 exports as off) |
-| 0x13C / 0x15C | 32 | sticks: `[01][?][01][dz×4][01 type curvature][??][points×8][01][??][axisRatio mouseDpi outputType][?][wheel×5]` | |
+| 0x13C / 0x15C | 32 | sticks: `[01][raw][01][dz×4][01 type curvature][??][points×8][01][invX invY][axisRatio mouseDpi outputType][cross][wheel×5]` | |
 | 0x17C | 32 | ? (Nexus writes 01 at 0x17C) | |
-| 0x19C / 0x1BE | 34 | Aim / Tilt: `[activate][triggerKey][02][01][dz×4][01 type curvature][??][points×8][01][???][axisRatio mouseDpi outputType][?][wheel×5]` | ends at 0x1DF |
+| 0x19C / 0x1BE | 34 | Aim / Tilt: `[activate][triggerKey][orientation][01][dz×4][01 type curvature][??][points×8][01][invX invY invYaw][axisRatio mouseDpi outputType][?][wheel×5]` | ends at 0x1DF |
 
 Target codes: front inputs = Nexus order + 1 (Up 1 … Camera 16), FL1 17, FR1 18, FL2 31, FR2 32, `NC` 0xFF, empty 0.
 **Hardware test (2026-11-20 ~20:30, three rounds):** profile 4's D-pad remapped to candidate codes, profile 4 active,
@@ -834,6 +834,106 @@ the 100A keyboard + mouse with an exclusive evdev grab so no key could reach the
 in time: 0xC5–0xC7, 0xE6, 0xD0. Host-side alternative: a uinput helper that turns controller buttons into any key.
 Stability note: after many knock cycles the app-mode stays shrank to ~5 s and then ~2 s (sessions cut off mid-write);
 stop cycling and let it rest when that happens.
+
+### Settings capture 3 (Windows VM, 2026-12-17) — applied to the Rust port
+
+From `~/gsn-capture/settings3` (REPORT-SETTINGS3.md, settings3-small.zip sha256 625c7998…): Nexus driven on profile 2,
+one labelled click per write (`actions.log` + `all-replay.txt`), each reverted. Checked against six decrypted exports
+of the same steps and against the byte/JSON pairs in both Nexus logs.
+- **0x02B + 0x02C = swapLS2DPad** (one 2-byte write, `01 01`), **0x02D = dpadDiagonalLockEnable**. The earlier
+  guesses were off by one; `xinputAbxyChange` has no byte (Nexus has no control for it on the G7 Pro).
+- **0x030 report rate**: 00 = 250 Hz, 01 = 500, 02 = 1000.
+- **0x032 joystick resolution** = `4 - extend.stickResolution` (00 = 12 bit … 04 = 8 bit; export pair: 8 bit = JSON 0).
+- **Stick block** (left 0x13C, right + 0x20): +1 rawEnabled (export pair), +0x15 / +0x16 invert X / Y (export pairs),
+  +0x19 output 01 left stick, 02 right stick, 03 direction buttons, 04 mouse, +0x1A overlap area (`cross`, 0–100),
+  +0x1B…+0x1F wheel mapping, which Nexus now saves as FF ("NC") where the controller had 00.
+- **Motion block** (Aim 0x19C, Tilt 0x1BE): +2 = `orientation` as a bit mask: 02 yaw (JSON 0), 01 roll (1),
+  03 yaw + roll (2). Pairs: Nexus log 2026-11-21 14:45:42 profile 2 Aim `03` = 2, 15:05:11 Shift Aim `01` = 1,
+  every saved profile `02` = 0; the click order in capture 3 was 02 → 01 → 03. Tilt only has 02 / 01.
+  Flags +0x16 invert X, +0x17 invert Y, +0x18 invert yaw: clicked were Aim Y (0x1B3) and yaw (0x1B4), Tilt X (0x1D4)
+  and Y (0x1D5); Aim X and Tilt yaw are decoded but not written.
+- **Button record**: +5 = "Continuous trigger" in Nexus (`toggleOnPress`), 0/1. Targets: E6 microphone icon (`Mute`),
+  E7 "⇌" icon (taken to be `Shift`; it gave no key output in the 2026-11-21 sweep), 10 Share, FF none, mouse
+  C8 left, C9 middle, CA right, **CC button 4, CB button 5** (swapped against the enum order), CD / CE wheel up / down.
+- **Light 0x1F6** = dock "Auto On/Off".
+- Not in Nexus for this controller: lighting colours/effects/brightness, auto sleep, sensorQuickMode, animation, both
+  ABXY swaps, stick sensitivity, outputTriggerRange, wireless sleep time, turbo. Only 03/04/07/09/0B/21/F2 were sent.
+- Nexus' log prints its profile JSON through a format call that collapses `}}` to `}`, so those lines do not parse
+  as JSON; read fields from them by pattern. Importing an export makes Nexus log the decrypted JSON.
+- Still open: gyro mode (`mappingType`), calibration, stick-centre fine-tune, XInputHID / PID 1022, the 2.4 GHz
+  dongle, the M button, on-pad profile / Shift switching, the `E0` stream under button presses.
+
+### Capture 3 addenda (2026-12-17, later the same day) — recorded, not implemented
+
+From the updated `~/gsn-capture/REPORT-SETTINGS3.md` (settings3-small.zip sha256 9ba3efb0…, 22 files). **The controller
+now runs firmware 2.5.5 (bcdDevice 0255); Nexus 2.6.7.0.** Everything above was captured on 2.5.1 and is not
+re-checked on 2.5.5 yet. The user also recalibrated triggers, sticks and gyro (cannot be undone).
+- **GIP input 0x20**: as `parse_input_report` has it; in addition payload [14] bit 01 = Share. Xbox button = GIP msg 0x07.
+  Paddles and M are not in 0x20.
+- **E0 stream** (offset 0 = E0): [5] low nibble hat (0F idle, 00 up, 02 right, 04 down, 06 left), high X 10, A 20, B 40,
+  Y 80; [6] LB 01, RB 02, LT 04, RT 08, View 10, Menu 20, LS 40, RS 80; [7] Xbox 01, Share 02; **[53] L4 08, R4 10,
+  M 20; [54] L5 01, R5 02**; [51]/[52] raw copies of [5]/[6]; [31..42] four 3-byte groups (profile LEDs?).
+- **M held = Shift layer**: `0F 30 00 00 00 01` every 60 ms and `0B` answers `0C 05`; M + Y/B/A/X switches profile.
+- **Dock**: brightness = light 0x1F9, values 19/32/4B/64/00 (confirmed by clicks); auto on/off 0x1F6. Left at 25 %.
+- **Calibration**: `FE 00 <mask>` starts, `FE 01 00` finishes, no reply; masks 0x03 triggers, 0x0C sticks, 0x10 gyro
+  (inferred from bits). Never send from Bulwark without an explicit request.
+- **Advanced / XInputHID mode = 3537:6700** (fw 2.5.5 only; hold View + X for 3 s in 100A; on Windows only with the
+  driver installed). Plain HID gamepad: input report 1, 17 bytes (`01 | X Y Rx Ry LT RT u16 | hat | 3 button bytes`,
+  [14] A 01 B 02 X 08 Y 10 LB 40 RB 80, [15] View 04 Menu 08 Xbox 10 LS 20 RS 40, [16] Share 01), rumble = output
+  report 2 `02 0F 00 00 00 v FF 00 EB`. The Windows driver is INF-only (Microsoft xinputhid.sys) for PIDs 6700–68FF,
+  so the last id in Nexus' G7 Pro records (`sku` in devices.rs, 0x6708 for Black-Red) is probably this mode's PID
+  range; the user's pad showed 6700. Nexus' own `23/24` switch was refused three times.
+- A long press of a bottom-row button moved the pad 6700 → 109B by itself; which button is not confirmed.
+- **Task F in the handoff (not started, the request covered A–E):** expose L4/R4/L5/R5, M and Share to Steam Input via
+  a daemon that holds app mode, reads E0 and feeds a uinput pad.
+
+### Hardware results on firmware 2.5.5 (Linux, 2026-12-17 evening, Rust port)
+
+- **After an app session the pad returns as 3537:6700**, not 100A (stored mode "XInputHID"; `21` now answers
+  `22 04 08 01 08 08`). **Knock from 6700** (GameSir's driver helper, decompiled `SendXInputHidSequence`): HID output
+  report 2 on interface 0 `02 0F 00 00 L R FF 00 00` with the letters scaled `v*100/255`, 25 ms apart, no stops, then
+  one zero report, repeated every 500 ms until the device is gone. Works: 6700 → 109B. Unscaled letters do nothing.
+- **One change per session.** The first `03` write or `07` switch gets `06 00`; the second is applied but gets no
+  answer; after that every command except `21` gets `06 01` and the pad leaves app mode. Same with the C++ prototype,
+  with or without padding, `21` polls, `F2`, 6 s gaps, or `07` first. Changes do persist. Unknown what Nexus 2.6.7
+  sends differently: needs a capture of two setting changes on 2.5.5. Bulwark sends one and refuses the next.
+- Nexus pads every `03` to 60 bytes; Bulwark does too now.
+- `E0` stream arrives at ~62 /s without xone; the 0x20 input report only when something changes.
+- Verified by read-back: swapLS2DPad on profile 2 (`01 01` at 0x02B), dock brightness and auto on/off; everything
+  restored byte-exact (backups in `~/gsn-capture/backup-linux-20261217`).
+- Opening the interface within ~1.5 s of xone's start-up floods `04 A0` identify frames; harmless so far.
+
+### 2.4 GHz dongle on Linux (2026-12-19, pad on firmware 2.5.5 with stored advanced mode)
+
+- Plug-in: `3537:0575` (bcd 1.47, "Xbox 360 Controller for Windows") for ~3 s, off the bus until the pad links, then
+  `3537:1022` (bcd 1.00): IF0 generic HID gamepad (123-byte descriptor, 4-byte rumble output without report ID), IF1
+  keyboard / consumer / mouse + vendor page 0xFFF0 (IN 0x10, IN 0x12, OUT 0x0F, 63 bytes). usbhid binds both; the pad
+  works as `/dev/input/js0`. No GIP interface, so no app mode and no `109C`.
+- Vendor report 0x0F: writes are accepted, no answer to `09`, `0B`, `04`, `21`, `F2`, bare or with a GIP-style header.
+- App-mode knock over the 4-byte rumble report: no re-enumeration for "gamesirapp" raw or scaled to 0..100, in bytes
+  0/1, 2/3, swapped or all four, with and without stop reports, 15 to 120 ms apart, repeated.
+- GameSir's driver helper only targets XUSB devices and HID PIDs 6700–68FF, so it has no path for 1022 either.
+- **Any USB reset reboots the dongle** to its base identity, so the kernel logs "device firmware changed" and
+  re-enumerates it. Seen 18:08–18:14: the SPICE client's auto-redirect (which resets the device) looped it as `100A`
+  (bcd 1.47, serial 001B90A641, "Xbox 360 Controller for Windows": the dongle's XInput identity, what Windows gets);
+  a usbfs reset of `1022` from Linux brought it back as **`109C`** (GIP, the pad's serial), which `xone-wired` then
+  resets in its probe (`usb_reset_device`, transport/wired.c:486) → endless 109C loop until the dongle is replugged.
+  So on Linux the dongle's GIP mode cannot coexist with xone-wired as it is, and usbredir cannot hold the dongle;
+  for a VM pass the port through (`usb-host,hostbus=…,hostport=…`), not the vendor/product ID.
+- **Way through (same evening):** reserve the dongle's hub port with usbfs `USBDEVFS_CLAIM_PORT`; the kernel then leaves
+  whatever appears there unconfigured and binds no driver. With the port reserved: usbfs reset of `1022` → `109C`
+  stays up; Bulwark sets configuration 1, gets the GIP announce and input reports, and `09` / `0B` / `04` / dock reads
+  answer (`09` gives `02550147` = pad + dongle firmware). No xone start-up needed beyond Bulwark's own power-on.
+- **Leaving app mode over the dongle:** nothing on the wire does it (session end, `F2` lapse, GIP power 05, USB reset:
+  still `109C`, even after minutes). Switching the hub port's power off and on does: cold start as `0575` (3 s), off
+  the bus until the pad links (3 s to 2 min seen), then `1022`, which the guard hands to usbhid.
+- `DongleGuard` (usb.rs) / `bulwark-cli dongle-guard` is that logic as a root service; it follows the dongle to any port
+  because the dongle always shows `0575` with drivers bound right after plug-in, before anything can go wrong.
+- The power cycle drops the pad's radio link (user: "it disconnects the controller"), so the guard's default is to
+  keep app mode and run the uinput bridge on it itself; clients ask for the device over `/run/bulwark/dongle-guard.sock`
+  (hold the connection = guard lets go). Tested as a user process with `BULWARK_GUARD_SOCKET`: session → guard serves
+  → second session interrupts it → guard resumes, no re-enumeration.
+- Not yet tried over the dongle: writes, real button presses through the bridge, the XUSB knock from `100A`.
 
 ## 11. Open questions
 

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.theelevatedone.bulwark</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Bulwark</name>
+  <summary>Configure G7-family game controllers</summary>
+  <description>
+    <p>
+      A Linux-native configuration tool for the GameSir G7 Pro controller: profiles, button remapping, stick and
+      trigger dead zones and curves, vibration and gyro settings, over USB, while the kernel driver keeps the
+      controller working as a gamepad.
+    </p>
+    <p>Not affiliated with or endorsed by GameSir.</p>
+  </description>
+  <launchable type="desktop-id">bulwark.desktop</launchable>
+  <url type="homepage">https://github.com/TheElevatedOne/bulwark</url>
+  <developer id="io.github.theelevatedone">
+    <name>TheElevatedOne</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>bulwark</binary>
+    <binary>bulwark-cli</binary>
+    <modalias>usb:v3537p*</modalias>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-17"/>
+  </releases>
+</component>

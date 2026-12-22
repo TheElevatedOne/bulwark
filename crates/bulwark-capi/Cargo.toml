@@ -1,0 +1,15 @@
+[package]
+name = "bulwark-capi"
+description = "C API (libbulwark.so, prefix bw_) for GameSir G7-family controllers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "bulwark"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+bulwark-core.workspace = true
+serde_json.workspace = true

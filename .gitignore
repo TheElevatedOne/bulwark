@@ -11,3 +11,4 @@ build/
 /*.jpg
 /*.jpeg
 /*.webp
+/target

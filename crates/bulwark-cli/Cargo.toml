@@ -1,0 +1,17 @@
+[package]
+name = "bulwark-cli"
+description = "Command line access to GameSir G7-family controllers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bulwark-cli"
+path = "src/main.rs"
+
+[dependencies]
+bulwark-core.workspace = true
+evdev = "0.13.2"
+libc = "0.2.191"
+serde_json.workspace = true

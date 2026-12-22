@@ -8,3 +8,4 @@ Icon=bulwark
 Terminal=false
 Categories=Settings;HardwareSettings;Game;
 Keywords=gamesir;g7;controller;gamepad;xbox;
+StartupWMClass=bulwark

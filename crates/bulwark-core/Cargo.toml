@@ -1,0 +1,12 @@
+[package]
+name = "bulwark-core"
+description = "Protocol, profile codec and USB transport for GameSir G7-family controllers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+rusb.workspace = true
+libc = "0.2.191"

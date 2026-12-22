@@ -1,0 +1,18 @@
+[package]
+name = "bulwark-gui"
+description = "GTK 4 configuration tool for GameSir G7-family controllers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bulwark"
+path = "src/main.rs"
+
+[dependencies]
+bulwark-core.workspace = true
+serde_json.workspace = true
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+gdk4-wayland = { version = "0.11", features = ["v4_12"] }
+cairo-rs = { version = "0.22", features = ["png"] }
