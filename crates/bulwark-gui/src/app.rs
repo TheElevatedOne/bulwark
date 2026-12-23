@@ -9,7 +9,7 @@ use bulwark_core::codec::unwritable_changes;
 use bulwark_core::devices::{link_name, Product};
 use bulwark_core::gip::{self, Frame};
 use bulwark_core::jsonx::{as_int, json_eq, str_of, Json, JsonExt};
-use bulwark_core::light::Dock;
+use bulwark_core::light::Lights;
 use bulwark_core::profile::{
     default_profile, export_profile, import_profile, normalize_profile, slot_name, PROFILE_SLOTS, SHIFT_SLOT,
 };
@@ -56,8 +56,8 @@ pub struct Model {
     pub on_device: Vec<Json>,
     pub slot: usize,
     pub active_slot: Option<usize>,
-    pub dock: Dock,
-    pub dock_on_device: Option<Dock>,
+    pub lights: Lights,
+    pub lights_on_device: Option<Lights>,
     pub usb_mode: Option<UsbModeStatus>,
     /// e.g. "0255"; empty when unknown
     pub firmware: String,
@@ -77,8 +77,8 @@ impl Model {
             on_device: vec![d; PROFILE_SLOTS + 1],
             slot: 1,
             active_slot: None,
-            dock: Dock::default(),
-            dock_on_device: None,
+            lights: Lights::default(),
+            lights_on_device: None,
             usb_mode: None,
             firmware: String::new(),
             art_scheme: "Automatic".into(),
@@ -113,8 +113,8 @@ impl Model {
         !json_eq(&self.profiles[s], &self.on_device[s])
     }
 
-    pub fn dock_dirty(&self) -> bool {
-        self.dock_on_device.is_some_and(|d| d != self.dock)
+    pub fn lights_dirty(&self) -> bool {
+        self.lights_on_device.is_some_and(|l| l != self.lights)
     }
 
     /// The name stored in the profile, or "Profile 1".
@@ -165,7 +165,7 @@ struct Snapshot {
     usb_mode: Option<UsbModeStatus>,
     /// index 1..5
     profiles: Vec<Json>,
-    dock: Option<Dock>,
+    lights: Option<Lights>,
 }
 
 fn read_snapshot(ctl: &mut Controller) -> bulwark_core::Result<Snapshot> {
@@ -179,7 +179,7 @@ fn read_snapshot(ctl: &mut Controller) -> bulwark_core::Result<Snapshot> {
         normalize_profile(&mut p, product);
         profiles.push(p);
     }
-    Ok(Snapshot { firmware, active, usb_mode, profiles, dock: ctl.read_dock().ok() })
+    Ok(Snapshot { firmware, active, usb_mode, profiles, lights: ctl.read_lights().ok() })
 }
 
 /// Progress of the running job, written by its thread.
@@ -373,8 +373,8 @@ impl App {
 
     // ---- jobs -----------------------------------------------------------------------------------
 
-    /// Runs `work` on another thread, with the controller moved into it, because a write can need several sessions
-    /// of ~10 s each. `done` runs on the main thread afterwards. One job at a time; a second one is ignored.
+    /// Runs `work` on another thread, with the controller moved into it, because connecting, disconnecting and large
+    /// changes take seconds. `done` runs on the main thread afterwards. One job at a time; a second one is ignored.
     fn run_job<T: Send + 'static>(
         self: &Rc<Self>,
         title: &str,
@@ -540,8 +540,8 @@ impl App {
         m.usb_mode = s.usb_mode;
         m.on_device = s.profiles.clone();
         m.profiles = s.profiles;
-        m.dock = s.dock.unwrap_or_default();
-        m.dock_on_device = s.dock;
+        m.lights = s.lights.unwrap_or_default();
+        m.lights_on_device = s.lights;
     }
 
     fn pump_tick(self: &Rc<Self>) -> ControlFlow {
@@ -610,7 +610,7 @@ impl App {
                 let mut m = app.model.borrow_mut();
                 m.active_slot = None;
                 m.usb_mode = None;
-                m.dock_on_device = None;
+                m.lights_on_device = None;
                 m.firmware.clear();
             }
             match (reason, r) {
@@ -655,14 +655,14 @@ impl App {
         }
     }
 
-    /// Writes what was changed on the visible page: the profile, or the dock settings.
+    /// Writes what was changed on the visible page: the profile, or the light and dock settings.
     pub fn apply(self: &Rc<Self>) {
         if let Err(why) = self.can_write() {
             return self.status(&format!("Not written: {why}"), true);
         }
         match self.scope.get() {
             Scope::Profile => self.apply_profile(),
-            Scope::Dock => self.apply_dock(),
+            Scope::Lights => self.apply_lights(),
             Scope::None => {}
         }
     }
@@ -704,22 +704,26 @@ impl App {
         });
     }
 
-    fn apply_dock(self: &Rc<Self>) {
-        let dock = self.model.borrow().dock;
+    fn apply_lights(self: &Rc<Self>) {
+        let lights = self.model.borrow().lights;
         let backup = self.backup_first();
         let work = move |ctl: Option<Controller>, _: &Progress| {
             let Some(mut ctl) = ctl else { return (None, (Err("not connected".to_string()), None)) };
-            let r = backup(&mut ctl).and_then(|_| ctl.write_dock(dock).map_err(|e| e.to_string()));
-            let now = ctl.read_dock().ok();
+            let r = backup(&mut ctl).and_then(|_| ctl.write_lights(lights).map_err(|e| e.to_string()));
+            let now = ctl.read_lights().ok();
             (Some(ctl), (r, now))
         };
-        self.run_job("Writing the dock settings", work, |app, (r, now)| {
-            if now.is_some() {
-                app.model.borrow_mut().dock_on_device = now;
+        self.run_job("Writing the light and dock settings", work, |app, (r, now)| {
+            if let Some(now) = now {
+                let mut m = app.model.borrow_mut();
+                m.lights_on_device = Some(now);
+                if r.is_ok() {
+                    m.lights = now; // without what the chosen effect does not use
+                }
             }
             match r {
-                Ok(()) => app.status("The dock settings are stored on the controller", false),
-                Err(e) => app.status(&format!("Writing the dock settings failed: {e}"), true),
+                Ok(()) => app.status("The light and dock settings are stored on the controller", false),
+                Err(e) => app.status(&format!("Writing the light and dock settings failed: {e}"), true),
             }
         });
     }
@@ -729,7 +733,7 @@ impl App {
             let mut m = self.model.borrow_mut();
             let s = m.slot;
             match self.scope.get() {
-                Scope::Dock => m.dock = m.dock_on_device.unwrap_or_default(),
+                Scope::Lights => m.lights = m.lights_on_device.unwrap_or_default(),
                 _ => m.profiles[s] = m.on_device[s].clone(),
             }
         }
@@ -865,7 +869,7 @@ impl App {
             let question = gtk::AlertDialog::builder()
                 .message("Restore this backup?")
                 .detail(format!(
-                    "All profiles, the Shift layer and the dock settings on the controller are replaced with those \
+                    "All profiles, the Shift layer, the light and the dock settings on the controller are replaced with those \
                      from {}. This can take two minutes.",
                     dir.file_name().unwrap_or_default().to_string_lossy()
                 ))
@@ -1005,7 +1009,7 @@ impl App {
                 }
                 w.slot_buttons[s].set_label(&label);
             }
-            let dirty = if scope == Scope::Dock { m.dock_dirty() } else { m.dirty(m.slot) };
+            let dirty = if scope == Scope::Lights { m.lights_dirty() } else { m.dirty(m.slot) };
             (m.slot, m.active_slot, connected && dirty)
         };
         if !w.slot_buttons[slot].is_active() {

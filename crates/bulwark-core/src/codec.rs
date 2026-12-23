@@ -25,7 +25,7 @@
 //!   0x032   1  joystick resolution: 00 = 12 bit .. 04 = 8 bit, i.e. 4 - extend.stickResolution
 //!   0x033  13  animation block, always 0 on the G7 Pro
 //!   0x040  7x20 buttons Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2,
-//!              FR1, FR2: KEY = [turbo on][turbo value][mapped 0/1][target1][target2][target3][toggle]
+//!              FR1, FR2: KEY = [turbo on][presses per second][mapped 0/1][target1][target2][target3][toggle]
 //!   0x0CC  28  L2, 0x0E8 R2 (0x104 and 0x120 have the same shape and stay 0):
 //!              [turbo on][turbo value][DEADZONE][mapped][target1..3][toggle][hair: 0x80|mode or 00, begin, end][CURVE]
 //!   0x13C  32  left stick, 0x15C right (0x17C is a third one, unused): [01][rawEnabled][DEADZONE][CURVE]

@@ -22,7 +22,8 @@ pub mod cmd {
     // Replies (GIP 0x10)
     /// [05 region addr_hi addr_lo len data..]
     pub const READ_REPLY: u8 = 0x05;
-    /// [06 status]: 00 done, 01 busy (firmware 2.5.5: the session is stuck, see `Controller::renew_session`)
+    /// [06 status]: 00 done, 01 busy (the controller is stuck, see `Controller::renew_session`), 03 profile selection
+    /// not saved
     pub const ACK: u8 = 0x06;
     /// [0A "0251" as UTF-16LE]
     pub const VERSION_REPLY: u8 = 0x0A;
@@ -265,7 +266,7 @@ pub const STREAM_BUTTONS: [(usize, u8, &str); 14] = [
 /// The app-mode stream (`E0`, ~62 Hz), as Nexus' parser reads it (`0x18452ca30`) and as captured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamState {
-    /// After the controller's own mapping: LX, LY, RX, RY, 0..255, centre 128.
+    /// After the controller's own mapping: LX, LY, RX, RY, 0..255, centre 128; 0 is left and up.
     pub sticks: [u8; 4],
     /// After mapping: LT, RT, 0..254.
     pub triggers: [u8; 2],
@@ -274,12 +275,13 @@ pub struct StreamState {
     /// What is physically pressed, same layout.
     pub raw_buttons: [u8; 3],
     pub extra: ExtraState,
-    /// Unprocessed stick positions, 0..65535, centre near 32768.
+    /// Unprocessed stick positions, 0..65535, centre near 32768, same directions.
     pub raw_sticks: [u16; 4],
     pub raw_triggers: [u8; 2],
-    /// x, y, z; `GYRO_LSB_PER_DPS` counts per degree per second. Reads 0 while the controller lies still.
+    /// `GYRO_LSB_PER_DPS` counts per degree per second around x (right), y (up) and z (towards the player); positive is
+    /// front edge up, turning left, leaning left. The same axes as SDL and the kernel's PlayStation driver.
     pub gyro: [i16; 3],
-    /// x, y, z; `ACCEL_LSB_PER_G` counts per g.
+    /// `ACCEL_LSB_PER_G` counts per g along the same axes; y is +1 g while the controller lies flat.
     pub accel: [i16; 3],
     pub calibration_mode: u8,
     /// `CALIBRATION_PARTS` bits

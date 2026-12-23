@@ -3,15 +3,15 @@
 
 use crate::codec::{decode_profile, encode_profile, unwritable_changes, LAYOUT_VERIFIED};
 use crate::devices::{find_model, DeviceModel, Product};
-use crate::gip::{self, Frame, Sequencer};
+use crate::gip::{self, Acknowledger, Frame, Sequencer};
 use crate::hex::to_hex;
 use crate::jsonx::Json;
-use crate::light::Dock;
+use crate::light::Lights;
 use crate::profile::{normalize_profile, PROFILE_SLOTS};
 use crate::protocol::*;
 use crate::sim::SimulatedTransport;
 use crate::transport::{DeviceIdentity, Error, ReadOnlyTransport, Result, Transport};
-use crate::usb::{scan_usb, session_cooldown_remaining_ms, UsbTransport};
+use crate::usb::{scan_usb, UsbTransport};
 use std::time::{Duration, Instant};
 
 pub type Progress<'a> = Option<&'a mut dyn FnMut(usize, usize)>;
@@ -47,7 +47,7 @@ pub struct ControllerInfo {
 /// App session (hardware, 2026-11-20): the first GameSir command opens a session. If no 0x0F message follows
 /// for ~1.8 s, the controller leaves GIP app mode and re-enumerates in XInput mode (100A). The Controller
 /// therefore sends F2 first and then F2 00 every `KEEP_ALIVE_MS` from command() and pump(). End the session with
-/// `close()`: the controller leaves app mode ~2 s later, and `close()` puts it back into the mode it was found in.
+/// `close()`, which leaves the controller in the mode it was found in, with a working gamepad.
 pub const KEEP_ALIVE_MS: u64 = 300;
 
 pub struct Controller {
@@ -60,12 +60,9 @@ pub struct Controller {
     /// Last image read/written per slot.
     images: [Vec<u8>; PROFILE_SLOTS + 1],
     handler: Option<FrameHandler>,
+    acks: Acknowledger,
     session_started: bool,
     last_vendor: Option<Instant>,
-    /// Write / switch-profile commands sent in this session (see `single_change_firmware`).
-    changes_sent: u32,
-    /// Reply to `09`, e.g. "0255"; over the dongle the pad comes first ("02550147"). Empty until asked.
-    firmware: String,
     renewed: u32,
 }
 
@@ -114,10 +111,9 @@ impl Controller {
             rumble_seq: Sequencer::default(),
             images: Default::default(),
             handler: None,
+            acks: Acknowledger::default(),
             session_started: false,
             last_vendor: None,
-            changes_sent: 0,
-            firmware: String::new(),
             renewed: 0,
         }
     }
@@ -143,7 +139,7 @@ impl Controller {
     pub fn app_session_started(&self) -> bool {
         self.session_started
     }
-    /// How often `renew_session()` ran, i.e. how many extra sessions the changes so far needed.
+    /// How often `renew_session()` ran.
     pub fn sessions_renewed(&self) -> u32 {
         self.renewed
     }
@@ -164,45 +160,21 @@ impl Controller {
         Ok(())
     }
 
-    /// Firmware 2.5.5 takes one change per app session (hardware, 2026-12-17 and 2026-12-23): the first `03` write
-    /// or `07` profile switch is acknowledged, a second one is carried out without an answer, and from then on
-    /// every command but `21` gets `06 01` (busy) until the controller has left app mode. Waiting, reading the
-    /// block back (`04`, `10`), `21`, keep-alives and the stored USB mode make no difference, and Nexus 2.6.7 loses
-    /// the controller the same way. Firmware 2.5.1 has no such limit.
-    fn single_change_firmware(&mut self) -> bool {
-        if self.firmware.is_empty() {
-            let _ = self.read_version();
-        }
-        match self.firmware.get(..4).and_then(|v| u16::from_str_radix(v, 16).ok()) {
-            Some(v) => v >= 0x0255,
-            None => self.info.identity.bcd_device >= 0x0255,
-        }
-    }
-
-    /// Ends the app session and starts a new one with the same controller. Over USB the controller leaves the bus
-    /// and comes back twice, which takes several seconds; the frame handler gets nothing meanwhile.
+    /// Restarts the controller and starts a new session with it. This gets one going again that has stopped answering
+    /// changes (see `UsbTransport`). Takes about five seconds over USB; the frame handler gets nothing meanwhile.
     pub fn renew_session(&mut self) -> Result<()> {
         self.transport.renew()?;
         self.info.identity = self.transport.identity();
         self.session_started = false;
         self.last_vendor = None;
-        self.changes_sent = 0;
         self.seq = Sequencer::default();
+        self.acks = Acknowledger::default();
         self.renewed += 1;
         Ok(())
     }
 
-    /// Makes room for one `03` or `07`: starts a new session when this one has had its change.
-    fn prepare_change(&mut self) -> Result<()> {
-        if self.changes_sent >= 1 && self.single_change_firmware() {
-            self.renew_session()?;
-        }
-        self.changes_sent += 1;
-        Ok(())
-    }
-
-    /// Ends the session and leaves the controller in the USB mode it was found in. Blocks for several seconds if
-    /// commands were sent over USB. Dropping a `Controller` without this only releases the interface.
+    /// Ends the session and leaves the controller in the USB mode it was found in, with a working gamepad. Blocks for
+    /// about three seconds if commands were sent over USB; dropping a `Controller` does the same without waiting.
     pub fn close(mut self) -> Result<()> {
         self.handler = None;
         self.transport.close()
@@ -241,8 +213,8 @@ impl Controller {
 
     /// ACKs frames that ask for it.
     fn handle_incoming(&mut self, f: &Frame) -> Result<()> {
-        if f.needs_ack() {
-            match self.transport.send(&gip::make_ack(f)) {
+        if let Some(ack) = self.acks.answer(f) {
+            match self.transport.send(&ack) {
                 Err(e) if !e.is_refused() => return Err(e),
                 _ => {} // ACKs are whitelisted; nothing else can end up here.
             }
@@ -277,9 +249,6 @@ impl Controller {
     /// never is, because it may have been carried out without an answer.
     pub fn command(&mut self, payload: &[u8], reply_id: u8) -> Result<Vec<u8>> {
         let change = matches!(payload.first(), Some(&cmd::WRITE_RANGE) | Some(&cmd::SWITCH_PROFILE));
-        if change {
-            self.prepare_change()?;
-        }
         // The first command of a session gets more time: the controller may still be settling after xone's start-up.
         // So does a change: storing it sometimes takes longer than 300 ms (hardware, 2026-12-23).
         let slow = change || !self.session_started;
@@ -312,10 +281,9 @@ impl Controller {
 
     // Commands (all verified on the wire, see protocol.rs)
 
-    /// Firmware, e.g. "0251".
+    /// Firmware, e.g. "0255"; over the dongle the controller comes first ("02550147").
     pub fn read_version(&mut self) -> Result<String> {
-        self.firmware = parse_version_reply(&self.command(&[cmd::VERSION], cmd::VERSION_REPLY)?);
-        Ok(self.firmware.clone())
+        Ok(parse_version_reply(&self.command(&[cmd::VERSION], cmd::VERSION_REPLY)?))
     }
 
     /// `None` on firmware that does not know the query (2.5.1).
@@ -350,7 +318,18 @@ impl Controller {
 
     pub fn switch_profile(&mut self, slot: usize) -> Result<()> {
         check_slot(slot)?;
-        self.command(&[cmd::SWITCH_PROFILE, slot as u8], cmd::ACK).map(|_| ())
+        let mut r = self.command(&[cmd::SWITCH_PROFILE, slot as u8], cmd::ACK);
+        if matches!(r, Err(Error::NoReply(_))) {
+            self.renew_session()?;
+            if self.read_profile_index()? == Some(slot) {
+                return Ok(());
+            }
+            r = self.command(&[cmd::SWITCH_PROFILE, slot as u8], cmd::ACK);
+        }
+        match r?.get(1) {
+            Some(0) => Ok(()),
+            _ => Err(Error::transport("the controller could not save the selected profile")),
+        }
     }
 
     /// F2: the controller starts its ~62 Hz E0 stream.
@@ -411,11 +390,11 @@ impl Controller {
         self.post(gip::RUMBLE, &build_rumble(lt, rt, left, right, duration_ms))
     }
 
-    /// GIP power message (options 0x20). Mode 0x05 makes the controller leave app mode for XInput mode (100A), as
-    /// Nexus does when it closes (Windows capture: 05 20 seq 01 05). The device drops off the bus ~1 s later.
-    pub fn set_power_mode(&mut self, mode: u8) -> Result<()> {
-        let seq = self.seq.next(true);
-        self.transport.send(&Frame::new(gip::POWER, gip::OPT_INTERNAL, seq, vec![mode]))
+    /// Makes `close()` leave the controller in standard or advanced mode instead of app mode.
+    pub fn leave_app_mode(&mut self) -> Result<()> {
+        self.start_stream()?; // without a session there would be nothing to end
+        self.transport.leave_app_mode();
+        Ok(())
     }
 
     /// `Err(reason)` when profile writes are not possible.
@@ -493,16 +472,17 @@ impl Controller {
         self.write_image(region::LIGHT, image, progress)
     }
 
-    pub fn read_dock(&mut self) -> Result<Dock> {
+    /// The light around the Xbox logo and the dock settings.
+    pub fn read_lights(&mut self) -> Result<Lights> {
         let l = self.read_light(None)?;
-        Dock::read(&l).ok_or_else(|| Error::transport("the light region is too short"))
+        Lights::read(&l).ok_or_else(|| Error::transport("the light region is too short"))
     }
 
-    /// Changes only the dock settings of the light region.
-    pub fn write_dock(&mut self, dock: Dock) -> Result<()> {
-        self.profile_writes_allowed().map_err(|w| Error::refused(format!("dock write refused: {w}")))?;
+    /// Changes only what differs from the light region on the controller.
+    pub fn write_lights(&mut self, lights: Lights) -> Result<()> {
+        self.profile_writes_allowed().map_err(|w| Error::refused(format!("light write refused: {w}")))?;
         let mut image = self.read_light(None)?;
-        dock.write(&mut image);
+        lights.write(&mut image);
         self.write_image(region::LIGHT, &image, None)
     }
 
@@ -528,9 +508,9 @@ impl Controller {
         self.send_vendor(&[cmd::CALIBRATE, step, mask])
     }
 
-    /// Brings a region to `target`: reads it, writes the blocks that differ and reads each one back. On firmware
-    /// 2.5.5 every block after the first needs a new session (`renew_session`). Safe to call again after an error:
-    /// it continues with whatever still differs.
+    /// Brings a region to `target`: reads it, writes the blocks that differ and reads each one back. If a change stays
+    /// unanswered the controller is restarted (`renew_session`). Safe to call again after an error: it continues with
+    /// whatever still differs.
     fn write_image(&mut self, region: u8, target: &[u8], mut progress: Progress) -> Result<()> {
         let mut current = self.read_range(region, 0, target.len(), None)?;
         let total = plan_blocks(&current, target).len();
@@ -545,7 +525,7 @@ impl Controller {
                     }
                 }
                 Err(Error::NoReply(_)) if unanswered < 2 => {
-                    // Unknown whether it was carried out: look at the region again in a new session.
+                    // Unknown whether it was carried out: look at the region again after a restart.
                     unanswered += 1;
                     self.renew_session()?;
                     current = self.read_range(region, 0, target.len(), None)?;
@@ -576,16 +556,11 @@ impl Controller {
 
 /// Opens the first USB controller (or the one at a specific bus path). Read-only unless `allow_writes`.
 /// A controller in XInput or advanced mode is switched to app mode first (`ControllerOptions::switch_mode`).
-/// Waits first if the previous config session ended less than `SESSION_COOLDOWN_MS` ago (usb.rs).
 pub fn open_usb_controller(
     allow_writes: bool,
     path: Option<&str>,
     options: ControllerOptions,
 ) -> std::result::Result<Controller, String> {
-    let wait = session_cooldown_remaining_ms();
-    if wait > 0 {
-        std::thread::sleep(ms(wait as u64));
-    }
     let list = scan_usb()?;
     let mut mine = list.iter().filter(|c| path.map_or(true, |w| w == c.path));
     let found = mine.clone().find(|c| c.interface.is_some()).or_else(|| mine.find(|c| c.mode.can_knock()));

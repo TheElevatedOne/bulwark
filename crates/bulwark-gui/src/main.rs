@@ -10,6 +10,7 @@ mod widgets;
 
 use app::{build_window, App, Options};
 use bulwark_core::jsonx::{as_int, JsonExt};
+use bulwark_core::light::{Lamp, LampEffect};
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{gio, graphene};
@@ -27,7 +28,7 @@ const USAGE: &str = "Usage: bulwark [options]
   --sim-pid HEX        simulate another model (e.g. 1010 for a G7 SE), implies --dry-run
   --read-only          never change the controller
   --unverified-layout  write profiles even if the byte layout is marked unverified
-  --page NAME          open on a page (home, buttons, sticks, triggers, motion, vibration, dock, controller, test)
+  --page NAME          open on a page (home, buttons, sticks, triggers, motion, vibration, lights, controller, test)
   --screenshot FILE    render the window to a PNG (implies --dry-run) and quit
   --render-art FILE [SCHEME] [WIDTH]
                        draw only the controller illustration to a PNG (no display needed) and quit
@@ -92,12 +93,15 @@ fn self_test(app: &Rc<App>) -> u8 {
     };
     let after = stored(app);
     check(after.is_some_and(|s| s.0 == 1), "apply reaches the device");
-    check(after.is_some_and(|s| s.1 > 0), "a large change takes several sessions");
-    app.scope.set(pages::Scope::Dock);
-    app.model.borrow_mut().dock.sleep_minutes = 15;
+    check(after.is_some_and(|s| s.1 == 0), "without a restart of the controller");
+    app.scope.set(pages::Scope::Lights);
+    let mut lights = app.model.borrow().lights;
+    lights.dock.sleep_minutes = 15;
+    lights.lamp = Lamp { effect: LampEffect::Breathe, color: [255, 0, 0], speed: 4 };
+    app.model.borrow_mut().lights = lights;
     app.apply();
     wait_for_job(app);
-    check(app.model.borrow().dock_on_device.is_some_and(|d| d.sleep_minutes == 15), "dock settings");
+    check(app.model.borrow().lights_on_device == Some(lights), "light and dock settings");
     app.scope.set(pages::Scope::Profile);
     app.select_slot(5);
     check(app.model.borrow().slot == 5, "shift layer selected");

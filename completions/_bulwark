@@ -5,7 +5,7 @@ _arguments \
     '--sim-pid[simulate another model]:product id (hex):' \
     '--read-only[never send commands that change the controller]' \
     '--unverified-layout[use the unverified byte layout on real hardware]' \
-    '--page[open on a page]:page:(home buttons sticks triggers motion vibration dock controller test)' \
+    '--page[open on a page]:page:(home buttons sticks triggers motion vibration lights controller test)' \
     '--screenshot[render the window to a PNG and quit]:file:_files -g "*.png"' \
     '--render-art[draw only the controller illustration]:file:_files -g "*.png"' \
     '--self-test[exercise the GUI against the simulator]' \

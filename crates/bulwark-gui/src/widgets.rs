@@ -16,6 +16,7 @@ enum Kind {
     Switch(gtk::Switch),
     Drop(gtk::DropDown),
     Seg(Vec<gtk::ToggleButton>),
+    Colour(gtk::ColorDialogButton),
     Redraw,
     Plain,
 }
@@ -70,6 +71,7 @@ impl Binder {
                         t.set_active(i as i64 == v);
                     }
                 }
+                Kind::Colour(c) => c.set_rgba(&rgba(v)),
                 Kind::Redraw => b.widget.queue_draw(),
                 Kind::Plain => {}
             }
@@ -148,6 +150,31 @@ pub fn toggle(app: &Rc<App>, get: Get, set: Set) -> gtk::Switch {
     });
     app.binder.add(s.clone().upcast(), Kind::Switch(s.clone()), Some(get));
     s
+}
+
+/// 0xRRGGBB
+fn rgba(v: i64) -> gtk::gdk::RGBA {
+    let c = |shift: u32| (v >> shift & 0xFF) as f32 / 255.0;
+    gtk::gdk::RGBA::new(c(16), c(8), c(0), 1.0)
+}
+
+/// A colour picker bound to a 0xRRGGBB value.
+pub fn colour_button(app: &Rc<App>, title: &str, get: Get, set: Set) -> gtk::ColorDialogButton {
+    let dialog = gtk::ColorDialog::new();
+    dialog.set_title(title);
+    dialog.set_with_alpha(false);
+    let b = gtk::ColorDialogButton::new(Some(dialog));
+    b.set_halign(gtk::Align::End);
+    let weak = Rc::downgrade(app);
+    b.connect_rgba_notify(move |b| {
+        if let Some(app) = weak.upgrade() {
+            let c = b.rgba();
+            let value = [c.red(), c.green(), c.blue()].iter().fold(0, |v, c| v << 8 | (c * 255.0).round() as i64);
+            changed_from(&app, &set, value);
+        }
+    });
+    app.binder.add(b.clone().upcast(), Kind::Colour(b.clone()), Some(get));
+    b
 }
 
 pub fn dropdown(app: &Rc<App>, labels: &[String], get: Get, set: Set, searchable: bool) -> gtk::DropDown {
@@ -647,10 +674,14 @@ pub fn glyph(name: &'static str) -> gtk::DrawingArea {
                 cr.rectangle(4.0, 8.0, 8.0, 6.0);
                 let _ = cr.fill();
             }
-            "dock" => {
-                cr.arc(8.0, 7.0, 4.0, PI, 2.0 * PI);
+            "light" => {
+                cr.arc(8.0, 8.0, 2.6, 0.0, 2.0 * PI);
                 let _ = cr.fill();
-                cr.rectangle(2.0, 9.0, 12.0, 4.5);
+                for i in 0..8 {
+                    let (s, c) = (i as f64 * PI / 4.0).sin_cos();
+                    cr.move_to(8.0 + 4.6 * c, 8.0 + 4.6 * s);
+                    cr.line_to(8.0 + 6.6 * c, 8.0 + 6.6 * s);
+                }
                 let _ = cr.stroke();
             }
             "profile" => {

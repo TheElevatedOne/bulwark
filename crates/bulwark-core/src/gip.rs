@@ -29,11 +29,13 @@ pub struct Frame {
     pub options: u8,
     pub sequence: u8,
     pub payload: Vec<u8>,
+    /// Chunked frames: the length of the whole message in its first frame, the offset of this part in the others.
+    pub chunk: Option<u32>,
 }
 
 impl Frame {
     pub fn new(id: u8, options: u8, sequence: u8, payload: Vec<u8>) -> Self {
-        Frame { id, options, sequence, payload }
+        Frame { id, options, sequence, payload, chunk: None }
     }
     pub fn needs_ack(&self) -> bool {
         self.options & OPT_ACK != 0
@@ -78,7 +80,7 @@ pub fn encode(frame: &Frame) -> Vec<u8> {
     out
 }
 
-/// Decodes one frame from a USB transfer. Chunked frames are returned as-is (payload = this chunk).
+/// Decodes one frame from a USB transfer. A chunked message comes as one frame per chunk.
 pub fn decode(data: &[u8]) -> Option<Frame> {
     if data.len() < 4 {
         return None;
@@ -87,10 +89,10 @@ pub fn decode(data: &[u8]) -> Option<Frame> {
     let (len, used) = decode_varint(&data[3..])?;
     let mut start = 3 + used;
     if f.options & OPT_CHUNK != 0 {
-        // Chunked: an offset varint follows; keep the rest as payload.
-        let (_offset, used2) = decode_varint(&data[start..])?;
+        let (offset, used2) = decode_varint(data.get(start..)?)?;
         start += used2;
-        f.payload = data[start..].to_vec();
+        f.chunk = Some(offset);
+        f.payload = data.get(start..)?.iter().take(len as usize).copied().collect();
         return Some(f);
     }
     let end = start + len as usize;
@@ -101,30 +103,56 @@ pub fn decode(data: &[u8]) -> Option<Frame> {
     Some(f)
 }
 
-/// Acknowledgement for a received frame that had `OPT_ACK` set.
-pub fn make_ack(received: &Frame) -> Frame {
-    let len = received.payload.len() as u16;
-    Frame {
-        id: ACKNOWLEDGE,
-        options: OPT_INTERNAL | (received.options & 0x0f),
-        sequence: received.sequence,
-        payload: vec![
+/// Acknowledges received frames. It follows chunked messages, because their acknowledgements count what has arrived
+/// so far and what is missing; a wrong count leaves the sender stuck.
+#[derive(Debug, Default, Clone)]
+pub struct Acknowledger {
+    /// Length of the chunked message that is coming in
+    total: u32,
+}
+
+impl Acknowledger {
+    /// The answer to `f`, if it needs one: frames that ask for it, and the last chunk of a message (like xone).
+    pub fn answer(&mut self, f: &Frame) -> Option<Frame> {
+        let len = f.payload.len() as u32;
+        let (received, missing) = match f.chunk {
+            None => (len, 0),
+            Some(total) if f.options & OPT_CHUNK_START != 0 => {
+                self.total = total;
+                (len, total.saturating_sub(len))
+            }
+            Some(offset) => (offset + len, self.total.saturating_sub(offset + len)),
+        };
+        let last = f.chunk.is_some() && len > 0 && received == self.total;
+        if !f.needs_ack() && !last {
+            return None;
+        }
+        let client = f.options & 0x0f;
+        let (received, missing) = ((received as u16).to_le_bytes(), (missing as u16).to_le_bytes());
+        let payload = vec![
             0x00,
-            received.id,
-            (received.options & OPT_INTERNAL) | (received.options & 0x0f),
-            (len & 0xff) as u8,
-            (len >> 8) as u8,
+            f.id,
+            (f.options & OPT_INTERNAL) | client,
+            received[0],
+            received[1],
             0x00,
             0x00,
-            0x00,
-            0x00,
-        ],
+            missing[0],
+            missing[1],
+        ];
+        Some(Frame::new(ACKNOWLEDGE, OPT_INTERNAL | client, f.sequence, payload))
     }
 }
 
-/// Power-on command (only needed when no kernel driver initialised the controller).
-pub fn make_power_on(sequence: u8) -> Frame {
-    Frame::new(POWER, OPT_INTERNAL, sequence, vec![0x00])
+/// Power modes. "On" is only needed when no kernel driver initialised the controller.
+pub const POWER_ON: u8 = 0x00;
+/// The controller leaves app mode for its standard or advanced mode; Nexus sends this when it closes.
+pub const POWER_LEAVE_APP_MODE: u8 = 0x05;
+/// The controller restarts as if it had been unplugged, and is back in app mode about two seconds later.
+pub const POWER_RESTART: u8 = 0x07;
+
+pub fn make_power(mode: u8, sequence: u8) -> Frame {
+    Frame::new(POWER, OPT_INTERNAL, sequence, vec![mode])
 }
 
 /// Separate sequence counters for internal and normal messages, 1..255.

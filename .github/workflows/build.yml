@@ -1,0 +1,82 @@
+# Builds Bulwark on Arch Linux, lints it and runs every test that needs no controller: the core tests, the GUI
+# self-test on an offscreen display, the C API test, and the checks of the desktop files and completions.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (Arch Linux x86_64)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install dependencies
+        run: >
+          pacman -Syu --noconfirm --needed git rust gtk4 libusb adwaita-icon-theme
+          appstream desktop-file-utils zsh fish
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-arch-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --workspace --release --locked
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --release --locked
+
+      - name: Test
+        run: cargo test --workspace --release --locked
+
+      - name: Command line
+        run: |
+          cli=target/release/bulwark-cli
+          $cli --version
+          $cli --sim status
+          $cli --sim batch "backup backup" "dock sleep 15" "light breathe ff8000 12" "restore backup" "profile switch 5"
+          $cli --sim profile dump 1 > p1.json
+          $cli --sim profile write 2 p1.json
+          ! $cli --sim --read-only dock led off
+
+      - name: GUI self-test
+        env:
+          GDK_BACKEND: broadway
+          BROADWAY_DISPLAY: ":5"
+          GDK_DEBUG: no-portals
+          GTK_A11Y: none
+        run: |
+          gtk4-broadwayd :5 &
+          sleep 1
+          target/release/bulwark --self-test
+
+      - name: C API
+        run: |
+          mkdir capi
+          cp target/release/libbulwark.so capi/libbulwark.so.0
+          cc -Wall -Werror -Icrates/bulwark-capi/include crates/bulwark-capi/test_capi.c -o capi/test capi/libbulwark.so.0
+          LD_LIBRARY_PATH=capi capi/test
+
+      - name: Desktop files, completions, install script
+        run: |
+          desktop-file-validate data/bulwark.desktop
+          appstreamcli validate --no-net data/io.github.theelevatedone.bulwark.metainfo.xml
+          bash -n completions/bulwark.bash completions/bulwark-cli.bash
+          zsh -n completions/_bulwark
+          zsh -n completions/_bulwark-cli
+          fish -n completions/bulwark.fish
+          fish -n completions/bulwark-cli.fish
+          packaging/install.sh "$PWD/root" /usr
+          test -x root/usr/bin/bulwark -a -f root/usr/share/applications/bulwark.desktop

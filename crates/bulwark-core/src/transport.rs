@@ -67,13 +67,15 @@ pub trait Transport: Send {
     fn read_only(&self) -> bool {
         false
     }
-    /// Ends the app session and starts a new one with the same controller (firmware 2.5.5 takes one change per
-    /// session, see `Controller::renew_session`). Takes several seconds over USB.
+    /// Restarts the controller and starts a new session with it. Takes about five seconds over USB.
     fn renew(&mut self) -> Result<()>;
-    /// Ends the session for good and leaves the controller in the USB mode it was found in.
+    /// Ends the session for good, leaves the controller in the USB mode it was found in and waits until the system
+    /// has its gamepad back.
     fn close(&mut self) -> Result<()> {
         Ok(())
     }
+    /// `close()` shall leave the controller in standard or advanced mode, even if it was found in app mode.
+    fn leave_app_mode(&mut self) {}
     /// The simulator behind this transport, for tests and the GUI's dry-run mode.
     fn as_sim(&self) -> Option<&SimulatedTransport> {
         None
@@ -135,6 +137,9 @@ impl Transport for ReadOnlyTransport {
     }
     fn renew(&mut self) -> Result<()> {
         self.inner.renew()
+    }
+    fn leave_app_mode(&mut self) {
+        self.inner.leave_app_mode()
     }
     fn close(&mut self) -> Result<()> {
         self.inner.close()

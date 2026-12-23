@@ -343,24 +343,25 @@ On the controller, holding <kbd>View</kbd>+<kbd>X</kbd> for 3 s switches between
 
 ## 5. GameSir command set (GIP message 0x0F)
 
-Payload byte 0 is the command. Requests are as short as needed; replies carry a 60-byte payload. Rows marked
-*static* were read from the code; none are hardware-verified.
+Payload byte 0 is the command. Every request is padded to 60 bytes like Nexus does it, and replies carry a 60-byte
+payload. "HW" = seen on the wire or used on hardware, *static* = only read from the code.
 
 ### Requests
 
 | Cmd | Payload | Meaning | Source |
 |---|---|---|---|
-| `03` | `03 20 <addr_hi> <addr_lo> <len> <data…>` | write (EEPROM/profile area). Seen: `03 20 01 F7 01 <x>` | *static* `0x18493f8d0` |
-| `04` | `04 <region> <addr_hi> <addr_lo> <len>` | read. Seen: `04 20 01 F7 01` (1 byte at `0x01F7`); whole-area reads in 55-byte chunks | *static* `0x184506690`, `0x184655e00` |
-| `10` | `10 <profile> <addr_hi> <addr_lo> <len>` | read a profile range, after a "profile changed" notification | *static* `0x184519440` |
-| `07` | `07 <index>` | probably switch active profile (built next to "Shift", `setDeviceProfileIndex`, "wrong profile index") | *static* `0x184516630` |
-| `09` | `09` | sent while connecting, next to `updateDeviceProperties`; maybe read firmware version / device info | *static* `0x184506720` |
-| `0B` | `0B` | probably read current profile index (sent on "ProfileNumberChanged" and next to `ReadCurrentProfileAck`) | *static* `0x1845058f0` |
-| `0D` | `0D <on> <value>` | set light state (light products) | *static* `0x18492bb20` |
-| `21` | `21` | read USB mode | *static* `0x18465ecb0` |
-| `23` | `23 <mode> <xinput_type>` | set USB mode; `xinput_type` 0x00 = auto, 0xFF = keep | *static* `0x184526390` |
-| `E2` | `E2 <side> <direction> <offset> 20` | stick centre fine-tune (`reqSetStickCenter`) | *static* `0x1845300a0` |
-| `F2` | `F2 <flag>` | sent from several product classes on connect; meaning unknown | *static* `0x184518eb0` |
+| `03` | `03 <region> <addr_hi> <addr_lo> <len> <data…>` | write at most 55 bytes → `06` | HW |
+| `04` | `04 <region> <addr_hi> <addr_lo> <len>` | read → `05` | HW |
+| `10` | `10 <region> <addr_hi> <addr_lo> <len>` | read → `11`; Nexus uses it after a "profile changed" notification | HW |
+| `07` | `07 <1..5>` | switch profile, 5 = Shift layer → `06` | HW |
+| `09` | `09` | firmware version → `0A` + UTF-16 text, "0255" (over the dongle pad + dongle, "02550147") | HW |
+| `0B` | `0B` | active profile → `0C <1..5>` | HW |
+| `0D` | `0D <on> <value>` | light state (light products) | *static* `0x18492bb20` |
+| `21` | `21` | USB mode → `22 <running> <stored> <forced> <after the session> <XInput type>`; answered by firmware 2.5.5 only | HW |
+| `23` | `23 <XInput type 06/08> <stored mode>` | set USB mode, stored 00 = automatic, FF = unchanged → `24 <status>` + the bytes of `22`. Refused (status 1) while the mode was picked on the pad | HW, *static* `0x184526390` |
+| `E2` | `E2 <side> <direction> 00 <offset>` | stick centre fine-tune → `E3 <status>` | *static* `0x1845300a0` |
+| `F2` | `F2`, then `F2 00` every second | app-mode keep-alive; starts the `E0` stream | HW |
+| `FE` | `FE 00 <mask>` / `FE 01 00` / `FE 02` | calibration: start / store / cancel. Mask: sticks 03, triggers 0C, motion 10. No reply, watch the stream | HW, *static* `0x18493dc00` |
 
 Read and write packets share one header built by `0x184506550`:
 
@@ -379,10 +380,30 @@ GIP payload.
 
 | Byte 0 | Meaning | Source |
 |---|---|---|
-| `E0` | profile/data reply and "profile changed" notification (logged as `ReadProfile`, `ReadCurrentProfileAck`, `ProfileChanged, profileNum, offset, length`, `ProfileChangeReadProfileAck`); 60 bytes | *static*, all four dispatchers |
+| `06` | answer to `03` / `07`: `00` done, `01` busy ("Device is busy now..."), `03` profile selection could not be saved | HW, *static* |
+| `0F` | `0F 30 …`: the active profile was changed on the pad (ask `0B`; repeated every 60 ms while M is held); `0F <region> <addr> <len>`: a profile was changed on the pad | HW |
+| `E0` | the live stream, ~62 per second, see below | HW |
 | `E3` | stick-centre ACK; byte 1 = status, `0` = success | *static* `0x184528580` |
-| `22` | read-USB-mode reply: mode, xinput type, "memory mode" flag, … | *static* `0x18452c990` |
-| `24` | set-USB-mode ACK; byte 1 = status: `0` success, `1` bad parameter or host is not a PC, `2` busy | *static* `0x184528580` |
+| `22`, `24` | USB mode, see `21` / `23`. Status of `24`: `0` success, `1` bad parameter or host is not a PC, `2` busy | HW |
+
+### Live stream (`E0`, parser `0x18452ca30`)
+
+| Offset | Content |
+|---|---|
+| 1–4 | sticks LX LY RX RY after mapping, 0–255, centre 128, 0 = left and **up** |
+| 5 | low nibble: hat (0 up, clockwise to 7, F idle); X 10, A 20, B 40, Y 80 |
+| 6 | LB 01, RB 02, LT 04, RT 08, View 10, Menu 20, LS 40, RS 80 |
+| 7 | Xbox 01, Share 02 |
+| 8, 9 | triggers after mapping |
+| 13–18 | gyro x, y, z, i16 little endian, 16.4 per °/s. Positive: front edge up, turning left, leaning left (the axes of SDL and the kernel's PlayStation driver: x right, y up, z to the player) |
+| 19–24 | accelerometer x, y, z, i16 little endian, 8192 per g; lying flat it reads 0, 1, 0 |
+| 26, 27 | calibration running, parts that passed (LS 01, RS 02, LT 04, RT 08, motion 10) |
+| 28, 29 | charging, battery in percent |
+| 31–42 | four RGB values: the lights as they are right now, at most 60 % of the colour set. 0 after ~160 s without input |
+| 43–50 | unprocessed sticks, 16 bit: four low bytes, then four high bytes, centre 32768 |
+| 51, 52 | like 5 and 6, but what is physically pressed |
+| 53, 54 | pressed: Xbox 01, Share 02, L4 08, R4 10, M 20; L5 01, R5 02 |
+| 55, 56 | unprocessed triggers |
 
 The command queue resends a command when its reply doesn't arrive and gives up with
 "Device response timed out for command 0x{cmd}, expected 0x{reply}". Profile writes are checked by reading back.
@@ -758,18 +779,36 @@ Source: Nexus "Export Profile" texts are base64 of **AES-256-CBC** (PKCS7) over 
 exports (`~/gsn-capture/decrypted/`, not in git) gave JSON/byte pairs for the same profiles. The UI sends plain JSON
 (`copyToClipboard`), the .NET backend encrypts. Bulwark does **not** ship that key.
 
-| Offset | Size | Field | Notes |
-|---|---|---|---|
-| 0x000 | 16 | name, ASCII | written + verified on hardware |
-| 0x020 | 4 | motors L, R, LT, RT = level × 25 | written + verified on hardware |
-| 0x024 | 2 | ? (00/01/02 while toggling trigger-vibration options) | not mapped |
-| 0x026 | 5 | audio: enable, volume, mixer, micMute, micSensitivity | |
-| 0x030 | 1 | ? (01; maybe reportRate) | not mapped |
-| 0x041 | 7×20 | buttons in Nexus order Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2, FR1, FR2: `[?][count][t1][t2][t3][?][?]` | first byte 0A factory / 00 after a Nexus save, exported as turbo 0 both times: not mapped |
-| 0x0CD / 0x0E9 | 28 | L2 / R2: `[?][01][dz b e ab ae][5×?][hair mode-if-on, begin, end][01 type curvature][??][4 points][?]` | hair "enabled" not readable (factory 01 exports as off) |
-| 0x13C / 0x15C | 32 | sticks: `[01][raw][01][dz×4][01 type curvature][??][points×8][01][invX invY][axisRatio mouseDpi outputType][cross][wheel×5]` | |
-| 0x17C | 32 | ? (Nexus writes 01 at 0x17C) | |
-| 0x19C / 0x1BE | 34 | Aim / Tilt: `[activate][triggerKey][orientation][01][dz×4][01 type curvature][??][points×8][01][invX invY invYaw][axisRatio mouseDpi outputType][?][wheel×5]` | ends at 0x1DF |
+The table below is what Nexus' own parser (`0x184918910`) reads, checked 2026-12-23 against every captured image; the
+capture notes further down are older and partly guessed (their button records start one byte late).
+
+| Offset | Size | Field |
+|---|---|---|
+| 0x000 | 32 | name, ASCII |
+| 0x020 | 4 | motors L, R, LT, RT = level × 25 |
+| 0x024 | 2 | trigger vibration LT, RT: 00 from the game, 01 force, 02 sync |
+| 0x026 | 5 | audio: enable, volume, mixer, micMute, micSensitivity (no page in Nexus) |
+| 0x02B | 2 | swapLS2DPad `[on][01]` |
+| 0x02D, 0x02E, 0x02F | 1 each | dpadDiagonalLockEnable, xinputAbxyChange, switchAbxyChange |
+| 0x030 | 1 | report rate 00 / 01 / 02 = 250 / 500 / 1000 Hz |
+| 0x031 | 1 | sensorQuickMode |
+| 0x032 | 1 | 4 − stickResolution |
+| 0x033 | 13 | animation, unused |
+| 0x040 | 7×20 | KEY records: Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2, FR1, FR2 |
+| 0x0CC, 0x0E8 | 28 each | L2, R2: `[turbo on][turbo value][DEADZONE][mapped][t1 t2 t3][toggle][hair 0x80 + mode, begin, end][CURVE]` |
+| 0x13C, 0x15C | 32 each | sticks: `[on][raw][DEADZONE][CURVE][on][invert X][invert Y][ADVANCE]` |
+| 0x19C, 0x1BE | 34 each | gyro Aim, Tilt: `[activate][trigger key][orientation][DEADZONE][CURVE][on][invert X][invert Y][invert yaw][ADVANCE]` |
+
+- KEY, 7 bytes: `[turbo on][presses per second][mapped][t1][t2][t3][toggle]`; `mapped` is a flag (01), not a count.
+  The firmware ignores a record with more than one target. Turbo needs a target, if only the button itself; without
+  one the button sends nothing. Half a turbo period is rounded up to whole reports: at 250 Hz a value of 10 gives
+  104 ms per press, 100 gives 16 ms
+- DEADZONE, 5 bytes: `[on][begin][end][antiBegin][antiEnd]`
+- CURVE, 13 bytes: `[on][type][curvature]` + 5 points x, y; the first one is 0, 0
+- ADVANCE, 9 bytes: `[axisRatio][mouseDpi][outputType][cross]` + targets **up, down, left, right, outer ring**
+
+`mappingType`, `outputTriggerRange`, `stickSensitivity`, `autoSleep` and `animationIndex` of the JSON have no byte on the
+G7 Pro.
 
 Target codes: front inputs = Nexus order + 1 (Up 1 … Camera 16), FL1 17, FR1 18, FL2 31, FR2 32, `NC` 0xFF, empty 0.
 **Hardware test (2026-11-20 ~20:30, three rounds):** profile 4's D-pad remapped to candidate codes, profile 4 active,
@@ -792,10 +831,12 @@ unmapped record bytes — offline (`tests/golden/profile3_nexus*`) **and on hard
 ~18:20, read back, then restored from the backup; all six regions identical afterwards). A change is writable
 exactly when it survives encode → decode; anything else is refused.
 
-**Light region (0x20, 511 bytes), read-only so far:** four repeated 124-byte blocks at 0x001/0x07D/0x0F9/0x175
-starting `01 05 0A 64 00 FF FF 00 FF FF …` (per-profile light animations?) and a tail at 0x1F2:
-`01 FF FF FF 00 0A 01 19`. A brightness change in Nexus (100 → 25, 07:32) wrote `0x1F9` 64 → 19 and `0x1F6`
-01 → 00; it survived the controller reset. `0x1F7` is the one byte Nexus also reads on its own (`04 20 01 F7 01`).
+**Light region (0x20, 511 bytes)**, parser `0x184513390`: 0x000 active effect; four effects of 124 bytes from 0x001,
+`[mode][count][20 − speed][brightness][8 frames × 5 LEDs × RGB]`; 0x1F1 one more LED `[on][value][R G B]`; 0x1F6 dock
+`[auto on/off][standby minutes][light on][brightness]`. The G7 Pro has one light, around the Xbox button, and shows the
+active effect at once (hardware, 2026-12-23): `mode` is the number of frames it fades through, 1 = steady; a step takes
+(20 − speed) × 0.2 s, at speed 20 it flickers. All profiles share it. `count`, `brightness` and the extra LED changed
+nothing in the stream. Nexus has no page for any of this.
 
 **Map-target ids (Nexus JSON names)** from the DLL's metadata (`.rdata` ~0x4f5590): besides the buttons there are
 `ExtraLSB ExtraRSB LSUp LSUnder LSLeft LSRight RSUp RSUnder RSLeft RSRight NC Fake Function TouchPad Option`, `KB_ESC`
@@ -863,7 +904,7 @@ of the same steps and against the byte/JSON pairs in both Nexus logs.
 - Still open: gyro mode (`mappingType`), calibration, stick-centre fine-tune, XInputHID / PID 1022, the 2.4 GHz
   dongle, the M button, on-pad profile / Shift switching, the `E0` stream under button presses.
 
-### Capture 3 addenda (2026-12-17, later the same day) — recorded, not implemented
+### Capture 3 addenda (2026-12-17, later the same day)
 
 From the updated `~/gsn-capture/REPORT-SETTINGS3.md` (settings3-small.zip sha256 9ba3efb0…, 22 files). **The controller
 now runs firmware 2.5.5 (bcdDevice 0255); Nexus 2.6.7.0.** Everything above was captured on 2.5.1 and is not
@@ -875,8 +916,8 @@ re-checked on 2.5.5 yet. The user also recalibrated triggers, sticks and gyro (c
   M 20; [54] L5 01, R5 02**; [51]/[52] raw copies of [5]/[6]; [31..42] four 3-byte groups (profile LEDs?).
 - **M held = Shift layer**: `0F 30 00 00 00 01` every 60 ms and `0B` answers `0C 05`; M + Y/B/A/X switches profile.
 - **Dock**: brightness = light 0x1F9, values 19/32/4B/64/00 (confirmed by clicks); auto on/off 0x1F6. Left at 25 %.
-- **Calibration**: `FE 00 <mask>` starts, `FE 01 00` finishes, no reply; masks 0x03 triggers, 0x0C sticks, 0x10 gyro
-  (inferred from bits). Never send from Bulwark without an explicit request.
+- **Calibration**: `FE 00 <mask>` starts, `FE 01 00` finishes, no reply (the masks noted here were swapped, see the
+  command table).
 - **Advanced / XInputHID mode = 3537:6700** (fw 2.5.5 only; hold View + X for 3 s in 100A; on Windows only with the
   driver installed). Plain HID gamepad: input report 1, 17 bytes (`01 | X Y Rx Ry LT RT u16 | hat | 3 button bytes`,
   [14] A 01 B 02 X 08 Y 10 LB 40 RB 80, [15] View 04 Menu 08 Xbox 10 LS 20 RS 40, [16] Share 01), rumble = output
@@ -893,10 +934,7 @@ re-checked on 2.5.5 yet. The user also recalibrated triggers, sticks and gyro (c
   `22 04 08 01 08 08`). **Knock from 6700** (GameSir's driver helper, decompiled `SendXInputHidSequence`): HID output
   report 2 on interface 0 `02 0F 00 00 L R FF 00 00` with the letters scaled `v*100/255`, 25 ms apart, no stops, then
   one zero report, repeated every 500 ms until the device is gone. Works: 6700 → 109B. Unscaled letters do nothing.
-- **One change per session.** The first `03` write or `07` switch gets `06 00`; the second is applied but gets no
-  answer; after that every command except `21` gets `06 01` and the pad leaves app mode. Same with the C++ prototype,
-  with or without padding, `21` polls, `F2`, 6 s gaps, or `07` first. Changes do persist. Unknown what Nexus 2.6.7
-  sends differently: needs a capture of two setting changes on 2.5.5. Bulwark sends one and refuses the next.
+- **One change per session**, then "busy": the controller was stuck without anyone noticing, see 2026-12-23 below.
 - Nexus pads every `03` to 60 bytes; Bulwark does too now.
 - `E0` stream arrives at ~62 /s without xone; the 0x20 input report only when something changes.
 - Verified by read-back: swapLS2DPad on profile 2 (`01 01` at 0x02B), dock brightness and auto on/off; everything
@@ -935,21 +973,41 @@ re-checked on 2.5.5 yet. The user also recalibrated triggers, sticks and gyro (c
   → second session interrupts it → guard resumes, no re-enumeration.
 - Not yet tried over the dongle: writes, real button presses through the bridge, the XUSB knock from `100A`.
 
+### Hardware results 2026-12-23 (cable, firmware 2.5.5)
+
+**The stuck controller.** After most sessions so far the controller was left in a state in which
+
+- xone fails with `process failed: -22`, hundreds of times, and there is no `/dev/input/js0`,
+- gyro and accelerometer in `E0` stand still, and gyro aiming does nothing,
+- one real change per session is answered; the second is carried out silently, then everything is `06 01`.
+
+It survives any number of USB mode changes and ends when the controller is switched off or restarted. The kernel log
+has the reason: 38 of 41 app-mode enumerations on 2026-12-17 and 46 of 50 on 2026-12-23 failed, always beginning with
+the one after a session. Bulwark gave the interface back to xone while the controller was about to leave app mode.
+xone's probe resets the device, asks for the GIP metadata (`04`) and authenticates (`06`); the mode change cut that off
+in the middle of a chunked transfer. From then on the answer to `04` announces 260 bytes, sends them in chunks of 58,
+misses the end (232 + 28) and goes on to 64 KiB.
+
+**The way out: GIP power mode 07** (`05 20 <seq> 01 07`). The controller restarts as if it had been unplugged, whatever
+state it is in, leaves the bus for ~1.3 s and comes back in app mode; xone has its gamepad 2.8 s after the command.
+Sessions now end with it, and the kernel driver is never attached again by hand. On a healthy controller one session
+takes any number of changes (checked with 4 to 30 in a row).
+
+- At the start of a session Bulwark sends `04` itself and restarts the controller if the answer has no end.
+- Nexus ends its sessions with power mode 05: the controller goes to its standard or advanced mode.
+- Storing a block sometimes takes longer than 300 ms. The answer is only awaited, never the change repeated.
+- `07 05` makes the Shift layer active, `0B` then answers 5.
+- Calibration, with the passed parts in byte 27: triggers and sticks need all their bits before `FE 01 00`; motion sets
+  its bit within 4.2 s when the controller lies still. `FE 02` ends the mode and keeps the old values.
+- Xbox + Share for 3 s did nothing. View + X for 3 s switches 6700 ↔ 100A and sets `forced` in `22`; while that is set,
+  `23` is refused with status 1.
+- Target codes 0xBE, 0xBF, 0xC0 and 0xC4 in profile 4 were left over from the code sweep of 2026-11-21.
+
 ## 11. Open questions
 
-- Options byte Windows uses for `GipMessageClass.Command` messages (`0x00` expected) and which message ID the
-  controller uses for its replies.
-- Meaning of commands `09` and `F2`, and of region byte `0x20` versus profile numbers in `04`/`10`.
-- Profile byte layout and per-device base address (to be captured).
-- Index of the Shift layer for `07`, and whether profile changes made with on-controller shortcuts arrive as `E0`
-  notifications.
-- Whether the "second ID" `0x10A0` is the XInputHID-mode PID.
-- How the button test's "original" key state is reported (`ReadKeyStatusAck`) and how calibration is driven
-  (`CalibrationRequest`, `PollCalibration`).
-- Whether xone re-initialises the controller cleanly after `libusb_attach_kernel_driver`.
-- G7 Pro: whether the dongle forwards `0x0F` commands unchanged, how many back buttons the hardware has (`FL1`/`FR1`
-  only, or also `FL2`/`FR2`), what the `M` button does, and the values of `sensorQuickMode`.
-- Which of the four receive dispatchers belongs to the G7 Pro class.
+- Stick-centre fine-tune (`E2`): never sent.
+- Whether writes work over the 2.4 GHz dongle.
+- Target codes 29, 30, 33, 34, 0x9D–0xC7: accepted, without any output seen.
 
 ## 12. Appendix: where things are
 

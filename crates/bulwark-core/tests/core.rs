@@ -2,7 +2,7 @@
 
 use bulwark_core::codec::*;
 use bulwark_core::devices::Product;
-use bulwark_core::gip::{self, Frame, Sequencer};
+use bulwark_core::gip::{self, Acknowledger, Frame, Sequencer};
 use bulwark_core::hex::from_hex;
 use bulwark_core::jsonx::{dump, json_eq, Json, JsonExt};
 use bulwark_core::light::*;
@@ -54,11 +54,28 @@ fn frames() {
     assert_eq!(gip::encode(&r), golden("rumble"));
 
     let inp = Frame::new(gip::STATUS, gip::OPT_ACK | gip::OPT_INTERNAL, 9, vec![1, 2, 3, 4]);
-    let ack = gip::make_ack(&inp);
+    let ack = Acknowledger::default().answer(&inp).unwrap();
     assert!(ack.id == gip::ACKNOWLEDGE && ack.sequence == 9 && ack.payload.len() == 9);
     assert!(ack.payload[1] == gip::STATUS && ack.payload[3] == 4);
 
-    assert_eq!(gip::encode(&gip::make_power_on(1)), vec![0x05, 0x20, 0x01, 0x01, 0x00]);
+    assert_eq!(gip::encode(&gip::make_power(gip::POWER_ON, 1)), vec![0x05, 0x20, 0x01, 0x01, 0x00]);
+
+    // The start of the controller's metadata (hardware, 2026-12-23): 260 bytes in chunks of 58. The first chunk asks
+    // for an acknowledgement, the last one gets one all the same (like xone does), the end marker does not.
+    let chunk = |options: u8, len: u8, at: [u8; 2]| {
+        let mut b = vec![gip::IDENTIFY, options, 1, len, at[0], at[1]];
+        b.resize(6 + len as usize, 0x55);
+        gip::decode(&b).unwrap()
+    };
+    let mut acks = Acknowledger::default();
+    let first = chunk(0xF0, 58, [0x84, 0x02]);
+    assert!(first.chunk == Some(260) && first.payload.len() == 58);
+    assert_eq!(acks.answer(&first).unwrap().payload, [0, 4, 0x20, 58, 0, 0, 0, 202, 0]);
+    assert!(acks.answer(&chunk(0xA0, 58, [0xBA, 0x00])).is_none());
+    let last = chunk(0xA0, 28, [0xE8, 0x01]);
+    assert_eq!(last.chunk, Some(232));
+    assert_eq!(acks.answer(&last).unwrap().payload, [0, 4, 0x20, 4, 1, 0, 0, 0, 0]);
+    assert!(acks.answer(&chunk(0xA0, 0, [0x84, 0x02])).is_none());
     assert!(gip::decode(&golden("read_profile_index")[..3]).is_none());
 
     let mut s = Sequencer::default();
@@ -115,6 +132,15 @@ fn profile() {
     *bad.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["CIR", "SQU", "TRI", "CRO", "BOGUS"]);
     *bad.at("Motion").at("Aim").at("activateBehavior") = json!(1);
     *bad.at("Motion").at("Tilt").at("activateBehavior") = json!(2);
+    // Turbo needs a target.
+    let mut turbo = p.clone();
+    for id in ["SQU", "FL1"] {
+        *turbo.at("KeyProfiles").at(id).at("key").at("turbo") = json!(10);
+    }
+    assert!(normalize_profile(&mut turbo, Product::G7Pro).is_empty());
+    let map = |id: &str| turbo["KeyProfiles"][id]["key"]["mapKeys"].clone();
+    assert_eq!((map("SQU"), map("FL1"), map("TRI")), (json!(["SQU"]), json!(["FL1"]), json!([])));
+
     let notes = normalize_profile(&mut bad, Product::G7Pro);
     assert!(!notes.is_empty());
     assert_eq!(bad["BasicInfo"]["motor"]["leftMotor"], json!(4));
@@ -308,6 +334,22 @@ fn light() {
     assert!(encode_light(&json!({"led": {"color": "red"}}), &image).is_err());
     let d = Dock::read(&image).unwrap();
     assert_eq!(d, Dock { auto_on_off: true, sleep_minutes: 10, led: false, brightness: 25 });
+
+    // The light around the Xbox button is the active effect, here the third.
+    let (from, to) = (1 + 124 * 2, 1 + 124 * 3);
+    let mut out = image.clone();
+    let red = Lamp { effect: LampEffect::Breathe, color: [255, 0, 0], speed: 18 };
+    red.write(&mut out);
+    assert_eq!(Lamp::read(&out), Some(red));
+    assert_eq!((out[from], out[from + 1], out[from + 2], out[from + 3]), (2, image[from + 1], 2, image[from + 3]));
+    assert_eq!((&out[from + 16..from + 19], out[from + 19..to].iter().max()), (&[255, 0, 0][..], Some(&0)));
+    assert_eq!((&out[..from], &out[to..]), (&image[..from], &image[to..]));
+    for effect in [LampEffect::Off, LampEffect::Cycle, LampEffect::Steady, LampEffect::Breathe] {
+        Lamp { effect, speed: 7, ..red }.write(&mut out);
+        let now = Lamp::read(&out).unwrap();
+        assert_eq!((now.effect, now.speed), (effect, 7));
+        assert_eq!(now.color == red.color, effect != LampEffect::Off);
+    }
 }
 
 #[test]
@@ -353,9 +395,8 @@ fn blocks() {
     assert_eq!((all.len(), all.iter().all(|b| b.len() <= CHUNK)), (9, true));
 }
 
-/// Firmware 2.5.5: one change per session. A whole factory-layout profile still gets through, in several sessions.
 #[test]
-fn one_change_per_session() {
+fn large_and_interrupted_changes() {
     let mut ctl = open_simulated_controller(false, 0x109B, false);
     let mut p = ctl.read_profile(4, None).unwrap();
     *p.at("BasicInfo").at("ProfileName") = json!("All of it");
@@ -364,10 +405,9 @@ fn one_change_per_session() {
     ctl.write_profile(4, &p, Some(&mut |i, n| seen.push((i, n)))).unwrap();
     let blocks = seen.len();
     assert!(blocks > 1 && seen == (1..=blocks).map(|i| (i, blocks)).collect::<Vec<_>>(), "{seen:?}");
-    assert_eq!(ctl.sim().unwrap().sessions() as usize, blocks);
     assert_json(&ctl.read_profile(4, None).unwrap(), &p);
-    ctl.switch_profile(5).unwrap(); // the Shift layer; needs one more session
-    assert_eq!(ctl.sim().unwrap().sessions() as usize, blocks + 1);
+    ctl.switch_profile(5).unwrap(); // the Shift layer
+    assert_eq!(ctl.sim().unwrap().sessions(), 1);
 
     // Interrupted: the error says how far it got, and writing the same profile again finishes it.
     let mut q = p.clone();
@@ -379,7 +419,6 @@ fn one_change_per_session() {
     let e = ctl.write_profile(4, &q, None).unwrap_err().to_string();
     assert!(e.contains("1 of 3 blocks are written"), "{e}");
     ctl.sim_mut().unwrap().unplug_after(None);
-    ctl.renew_session().unwrap();
     ctl.write_profile(4, &q, None).unwrap();
     assert_json(&ctl.read_profile(4, None).unwrap(), &q);
 
@@ -390,14 +429,24 @@ fn one_change_per_session() {
     *r.at("BasicInfo").at("ProfileName") = json!("Once");
     ctl.write_profile(4, &r, None).unwrap();
     assert_eq!(ctl.sim().unwrap().write_log().len(), sent + 1);
+}
 
-    // Older firmware takes everything in one session.
-    let mut old = open_simulated_controller(false, 0x109B, false);
-    old.sim_mut().unwrap().set_firmware("0251");
-    old.read_profile(4, None).unwrap();
-    old.write_profile(4, &p, None).unwrap();
-    old.switch_profile(2).unwrap();
-    assert_eq!(old.sim().unwrap().sessions(), 1);
+#[test]
+fn stuck_controller() {
+    // It answers one change, does the second silently and is busy from then on: Bulwark restarts it and goes on.
+    let mut ctl = open_simulated_controller(false, 0x109B, false);
+    let mut p = ctl.read_profile(4, None).unwrap();
+    *p.at("BasicInfo").at("ProfileName") = json!("Stuck");
+    *p.at("Motion").at("Tilt").at("activateBehavior") = json!(1);
+    ctl.sim_mut().unwrap().set_stuck();
+    ctl.write_profile(4, &p, None).unwrap();
+    assert_eq!(ctl.sessions_renewed(), 1);
+    assert_json(&ctl.read_profile(4, None).unwrap(), &p);
+
+    ctl.sim_mut().unwrap().set_stuck();
+    ctl.switch_profile(2).unwrap();
+    ctl.switch_profile(3).unwrap();
+    assert_eq!((ctl.sessions_renewed(), ctl.read_profile_index().unwrap()), (2, Some(3)));
 }
 
 #[test]
@@ -436,11 +485,11 @@ fn simulator() {
     assert!(matches!(ctl.switch_profile(6), Err(Error::Transport(_))));
     assert_eq!(ctl.read_usb_mode().unwrap().unwrap().stored, 8);
     assert!(ctl.set_usb_mode(8, 0).unwrap_err().is_refused());
-    let mut dock = ctl.read_dock().unwrap();
-    assert!(!dock.auto_on_off && dock.brightness == 25);
-    dock.auto_on_off = true;
-    ctl.write_dock(dock).unwrap();
-    assert_eq!(ctl.read_dock().unwrap(), dock);
+    let mut lights = ctl.read_lights().unwrap();
+    assert!(!lights.dock.auto_on_off && lights.dock.brightness == 25);
+    lights.dock.auto_on_off = true;
+    ctl.write_lights(lights).unwrap();
+    assert_eq!(ctl.read_lights().unwrap(), lights);
     assert_eq!(ctl.read_range(region::LIGHT, 0x1F6, 4, None).unwrap(), vec![1, 10, 1, 25]);
     assert_eq!(ctl.read_light(None).unwrap().len(), LIGHT_BYTES);
 

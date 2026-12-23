@@ -2,7 +2,7 @@
 _bulwark_cli() {
     local cur prev words cword
     _init_completion || return
-    local opts="--sim --sim-pid --device --read-only --allow-writes --unverified-layout --no-backup --no-restore
+    local opts="--sim --sim-pid --device --read-only --allow-writes --unverified-layout --no-backup
         -v --verbose -h --help -V --version"
     local cmds="list status monitor calibrate usb-mode bridge profile dock light backup restore batch rumble app-mode
         xinput-mode dongle-guard models codec read raw sniff"
@@ -48,7 +48,12 @@ _bulwark_cli() {
                        brightness) COMPREPLY=($(compgen -W "0 25 50 75 100" -- "$cur")) ;;
                    esac ;;
             esac ;;
-        light) if ((n == 1)); then COMPREPLY=($(compgen -W "write save restore" -- "$cur")); else _filedir; fi ;;
+        light)
+            if ((n == 1)); then
+                COMPREPLY=($(compgen -W "off steady breathe cycle json write save restore" -- "$cur"))
+            elif [[ $sub == @(write|save|restore) ]]; then
+                _filedir
+            fi ;;
         codec) if ((n == 1)); then COMPREPLY=($(compgen -W "decode encode" -- "$cur")); else _filedir; fi ;;
         backup|restore) _filedir -d ;;
         calibrate) ((n == 1)) && COMPREPLY=($(compgen -W "triggers sticks both motion" -- "$cur")) ;;

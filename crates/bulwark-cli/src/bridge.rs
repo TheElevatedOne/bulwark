@@ -13,7 +13,7 @@
 //! Rumble from games (FF_RUMBLE) is passed on as GIP rumble.
 //!
 //! A second device, "... Motion Sensors", carries the accelerometer (ABS_X/Y/Z) and the gyro (ABS_RX/RY/RZ) with
-//! INPUT_PROP_ACCELEROMETER, the way the kernel's PlayStation and Switch drivers do it.
+//! INPUT_PROP_ACCELEROMETER, the way the kernel's PlayStation driver does it; the controller has the same axes.
 
 use bulwark_core::controller::Controller;
 use bulwark_core::gip::{self, Frame};

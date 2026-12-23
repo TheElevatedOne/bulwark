@@ -250,7 +250,12 @@ pub fn normalize_profile(p: &mut Json, product: Product) -> Vec<String> {
                     n.push(format!("{}.mapKeys: dropped {}", k.id, dump(&m)));
                 }
             }
-            *maps = Json::Array(clean);
+            // With turbo on, a button without a target sends nothing at all (hardware, 2026-12-23), so it gets itself.
+            let special = as_int(&entry["key"]["turbo"]) != Some(0) || entry["key"]["toggleOnPress"] == true;
+            if clean.is_empty() && special {
+                clean.push(json!(k.id));
+            }
+            *entry.at("key").at("mapKeys") = Json::Array(clean);
         }
         for t in ["L2", "R2"] {
             let e = keys.at(t);

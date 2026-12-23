@@ -8,7 +8,10 @@
 //!   0x1F6    9  dock: [auto on/off][sleep minutes][LED on][LED brightness][5 x 0]
 //! ```
 //!
-//! Nexus has no lighting page for the G7 Pro; the dock bytes were confirmed by labelled clicks (2026-12-17).
+//! Nexus has no lighting page for the G7 Pro; the dock bytes were confirmed by labelled clicks (2026-12-17). The
+//! controller has one light, the ring around the Xbox logo. It shows the active effect (hardware, 2026-12-23): `mode`
+//! is the number of frames it fades through (1 = steady), a step takes (20 - speed) x 0.2 s, all profiles share it,
+//! and the light sleeps after ~160 s without input. `brightness` and the extra LED did nothing in the stream's values.
 
 use crate::jsonx::{as_int, Json};
 use crate::protocol::LIGHT_BYTES;
@@ -53,6 +56,96 @@ impl Dock {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LampEffect {
+    Off,
+    #[default]
+    Steady,
+    /// The colour fades out and in again.
+    Breathe,
+    /// Through the colours of the rainbow, or whatever other frames are stored.
+    Cycle,
+}
+
+/// The light around the Xbox logo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lamp {
+    pub effect: LampEffect,
+    /// Not used by `Off` and `Cycle`.
+    pub color: [u8; 3],
+    /// `LAMP_SPEEDS`; only for `Breathe` and `Cycle`.
+    pub speed: u8,
+}
+
+/// Slowest (3.8 s per colour) to fastest (0.4 s); 20 only flickers.
+pub const LAMP_SPEEDS: std::ops::RangeInclusive<u8> = 1..=18;
+const RAINBOW: [[u8; 3]; 6] = [[255, 0, 0], [255, 255, 0], [0, 255, 0], [0, 255, 255], [0, 0, 255], [255, 0, 255]];
+
+impl Default for Lamp {
+    fn default() -> Self {
+        Lamp { effect: LampEffect::Steady, color: [0, 255, 255], speed: 10 } // as from the factory
+    }
+}
+
+impl Lamp {
+    pub fn read(image: &[u8]) -> Option<Lamp> {
+        let o = effect_offset((*image.first()? as usize).min(EFFECTS - 1));
+        let e = image.get(o..o + EFFECT_BYTES)?;
+        let frame = |f: usize| [0, 1, 2].map(|k| e[4 + f * LEDS * 3 + k]);
+        let speed = (SPEED_MAX as u8).saturating_sub(e[2]).clamp(*LAMP_SPEEDS.start(), *LAMP_SPEEDS.end());
+        let effect = match (e[0], frame(0), frame(1)) {
+            (0 | 1, [0, 0, 0], _) => LampEffect::Off,
+            (0 | 1, ..) => LampEffect::Steady,
+            (2, _, [0, 0, 0]) => LampEffect::Breathe,
+            _ => LampEffect::Cycle,
+        };
+        let color = if effect == LampEffect::Off { Lamp::default().color } else { frame(0) };
+        Some(Lamp { effect, color, speed })
+    }
+
+    /// Changes the active effect of `image` if it is not this one already.
+    pub fn write(&self, image: &mut [u8]) {
+        let Some(now) = Lamp::read(image) else { return };
+        if now == *self {
+            return;
+        }
+        let frames: &[[u8; 3]] = match self.effect {
+            LampEffect::Off => &[[0; 3]],
+            LampEffect::Steady => &[self.color],
+            LampEffect::Breathe => &[self.color, [0; 3]],
+            LampEffect::Cycle => &RAINBOW,
+        };
+        let o = effect_offset((image[0] as usize).min(EFFECTS - 1));
+        let e = &mut image[o..o + EFFECT_BYTES];
+        e[2] = SPEED_MAX as u8 - self.speed.clamp(*LAMP_SPEEDS.start(), *LAMP_SPEEDS.end());
+        if self.effect == LampEffect::Cycle && now.effect == LampEffect::Cycle {
+            return; // keep its colours
+        }
+        e[0] = frames.len() as u8;
+        for (i, c) in e[4..].iter_mut().enumerate() {
+            *c = frames.get(i / (LEDS * 3)).map_or(0, |f| f[i % 3]);
+        }
+    }
+}
+
+/// Everything in the light region that has a page in Bulwark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lights {
+    pub lamp: Lamp,
+    pub dock: Dock,
+}
+
+impl Lights {
+    pub fn read(image: &[u8]) -> Option<Lights> {
+        Some(Lights { lamp: Lamp::read(image)?, dock: Dock::read(image)? })
+    }
+
+    pub fn write(&self, image: &mut [u8]) {
+        self.lamp.write(image);
+        self.dock.write(image);
+    }
+}
+
 fn effect_offset(i: usize) -> usize {
     1 + EFFECT_BYTES * i
 }
@@ -62,7 +155,12 @@ fn hex(c: &[u8]) -> Json {
 }
 
 fn parse_hex(v: &Json) -> Option<[u8; 3]> {
-    let s = v.as_str()?.strip_prefix('#').filter(|s| s.len() == 6 && s.is_ascii())?;
+    parse_color(v.as_str()?)
+}
+
+/// "#RRGGBB" or "RRGGBB"
+pub fn parse_color(s: &str) -> Option<[u8; 3]> {
+    let s = Some(s.strip_prefix('#').unwrap_or(s)).filter(|s| s.len() == 6 && s.is_ascii())?;
     let b = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
     Some([b(0)?, b(2)?, b(4)?])
 }

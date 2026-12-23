@@ -18,7 +18,7 @@ _bulwark_cli() {
         'bridge:virtual gamepad with paddles, M, Share and motion sensor'
         'profile:read, write, back up or switch a profile'
         'dock:show or set the charging dock settings'
-        'light:the light region'
+        'light:show or set the light around the Xbox button'
         'backup:save everything the controller stores'
         'restore:write a backup back'
         'batch:run several commands in one session'
@@ -40,7 +40,6 @@ _bulwark_cli() {
         '--allow-writes[also let raw change the controller]' \
         '--unverified-layout[allow profile writes with an unverified layout]' \
         '--no-backup[do not save a backup before changing settings]' \
-        '--no-restore[leave the controller alone after a session]' \
         '(-v --verbose)'{-v,--verbose}'[print every GIP frame]' \
         '(- *)'{-h,--help}'[show help]' \
         '(- *)'{-V,--version}'[show the version]' \
@@ -64,7 +63,11 @@ _bulwark_cli() {
                                brightness) _values 'percent' 0 25 50 75 100 ;;
                            esac ;;
                     esac ;;
-                light) if (( CURRENT == 2 )); then _values 'action' write save restore; else _files; fi ;;
+                light)
+                    case $CURRENT in
+                        2) _values 'effect or action' off steady breathe cycle json write save restore ;;
+                        *) [[ $words[2] == (write|save|restore) ]] && _files ;;
+                    esac ;;
                 codec) if (( CURRENT == 2 )); then _values 'action' decode encode; else _files; fi ;;
                 backup|restore) _files -/ ;;
                 calibrate) (( CURRENT == 2 )) && _values 'part' triggers sticks both motion ;;

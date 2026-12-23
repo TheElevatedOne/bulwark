@@ -9,7 +9,6 @@ complete -c bulwark-cli -l read-only -d 'Refuse every command that changes the c
 complete -c bulwark-cli -l allow-writes -d 'Also let raw change the controller'
 complete -c bulwark-cli -l unverified-layout -d 'Allow profile writes with an unverified layout'
 complete -c bulwark-cli -l no-backup -d 'Do not save a backup before changing settings'
-complete -c bulwark-cli -l no-restore -d 'Leave the controller alone after a session'
 complete -c bulwark-cli -s v -l verbose -d 'Print every GIP frame'
 complete -c bulwark-cli -s h -l help -d 'Show help'
 complete -c bulwark-cli -s V -l version -d 'Show the version'
@@ -21,7 +20,7 @@ complete -c bulwark-cli -n "$none" -a usb-mode -d 'Show or set the USB mode for 
 complete -c bulwark-cli -n "$none" -a bridge -d 'Virtual gamepad with paddles and motion sensor'
 complete -c bulwark-cli -n "$none" -a profile -d 'Read, write, back up or switch a profile'
 complete -c bulwark-cli -n "$none" -a dock -d 'Charging dock settings'
-complete -c bulwark-cli -n "$none" -a light -d 'The light region'
+complete -c bulwark-cli -n "$none" -a light -d 'Light around the Xbox button'
 complete -c bulwark-cli -n "$none" -a backup -d 'Save everything the controller stores'
 complete -c bulwark-cli -n "$none" -a restore -d 'Write a backup back'
 complete -c bulwark-cli -n "$none" -a batch -d 'Several commands in one session'
@@ -39,7 +38,7 @@ complete -c bulwark-cli -n '__fish_seen_subcommand_from profile; and __fish_seen
 complete -c bulwark-cli -n '__fish_seen_subcommand_from dock; and not __fish_seen_subcommand_from auto sleep led brightness' -a 'auto sleep led brightness'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from dock; and __fish_seen_subcommand_from auto led' -a 'on off'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from dock; and __fish_seen_subcommand_from brightness' -a '0 25 50 75 100'
-complete -c bulwark-cli -n '__fish_seen_subcommand_from light; and not __fish_seen_subcommand_from write save restore' -a 'write save restore'
+complete -c bulwark-cli -n '__fish_seen_subcommand_from light; and not __fish_seen_subcommand_from off steady breathe cycle json write save restore' -a 'off steady breathe cycle json write save restore'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from codec; and not __fish_seen_subcommand_from decode encode' -a 'decode encode'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from calibrate' -a 'triggers sticks both motion'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from usb-mode' -a 'standard advanced'
@@ -47,4 +46,5 @@ complete -c bulwark-cli -n '__fish_seen_subcommand_from monitor' -l json -d 'One
 complete -c bulwark-cli -n '__fish_seen_subcommand_from bridge' -a 'log' -d 'Print every button change'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from bridge' -l no-motion -d 'No motion sensor device'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from dongle-guard' -l power-cycle -d 'Cut the port power instead of serving the pad'
-complete -c bulwark-cli -n '__fish_seen_subcommand_from profile light codec backup restore' -F
+complete -c bulwark-cli -n '__fish_seen_subcommand_from profile codec backup restore' -F
+complete -c bulwark-cli -n '__fish_seen_subcommand_from light; and __fish_seen_subcommand_from write save restore' -F

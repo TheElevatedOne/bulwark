@@ -62,8 +62,10 @@ impl Stream {
     }
 }
 
-fn stick(v: u8) -> f64 {
-    ((v as f64 - 128.0) / 127.0).clamp(-1.0, 1.0)
+/// -1..1, right and up positive (the stream counts Y downwards).
+fn stick(s: &StreamState, axis: usize) -> f64 {
+    let v = ((s.sticks[axis] as f64 - 128.0) / 127.0).clamp(-1.0, 1.0);
+    if axis % 2 == 1 { 0.0 - v } else { v }
 }
 
 fn to_json(s: &StreamState) -> serde_json::Value {
@@ -98,10 +100,10 @@ pub fn monitor(ctl: &mut Controller, seconds: u64, json: bool) -> Result<(), Err
                 out,
                 "{}L {:+.2} {:+.2}  R {:+.2} {:+.2}  LT {:3} RT {:3}  gyro {:+6.0} {:+6.0} {:+6.0} °/s  accel {:+.2} {:+.2} {:+.2} g  {} %{}  {}{}",
                 if terminal { "\r" } else { "" },
-                stick(s.sticks[0]),
-                stick(s.sticks[1]),
-                stick(s.sticks[2]),
-                stick(s.sticks[3]),
+                stick(&s, 0),
+                stick(&s, 1),
+                stick(&s, 2),
+                stick(&s, 3),
                 s.triggers[0],
                 s.triggers[1],
                 g[0],

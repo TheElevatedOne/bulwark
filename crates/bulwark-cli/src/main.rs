@@ -10,10 +10,10 @@ use bulwark_core::gip::{self, Frame};
 use bulwark_core::hex::{from_hex, to_hex};
 use bulwark_core::jsonx::{dump_pretty, str_of};
 use bulwark_core::profile::{default_profile, import_profile, normalize_profile, slot_name};
-use bulwark_core::light::{decode_light, encode_light, DOCK_BRIGHTNESS_STEPS};
+use bulwark_core::light::{decode_light, encode_light, parse_color, Lamp, LampEffect, DOCK_BRIGHTNESS_STEPS, LAMP_SPEEDS};
 use bulwark_core::names::usb_mode_name;
 use bulwark_core::protocol::{self, firmware_name};
-use bulwark_core::usb::{mark_session_ended, scan_usb, session_cooldown_remaining_ms, switch_to_app_mode, UsbMode};
+use bulwark_core::usb::{scan_usb, stay_in_app_mode, UsbMode};
 use bulwark_core::{open_simulated_controller, open_usb_controller, Controller, ControllerOptions, Error};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -29,7 +29,6 @@ Options:
   --allow-writes      also let `raw` send commands that change the controller
   --unverified-layout allow profile writes even if the layout is marked unverified
   --no-backup         do not save a backup before a command that changes settings
-  --no-restore        leave the controller alone after a session (it goes back to its own USB mode)
   -v, --verbose       print every GIP frame
   -h, --help          show this help
   -V, --version       show the version
@@ -56,14 +55,17 @@ Profiles (N = 1-4, 5 = Shift layer):
   profile default              print the default G7 Pro profile
   profile check FILE           validate a JSON profile and print what had to be fixed
 
-Dock and lights:
+Light and dock:
+  light                        show the light around the Xbox button
+  light off|steady|breathe|cycle [COLOUR] [SPEED]
+                               change it. COLOUR is RRGGBB, e.g. ff8000; SPEED is 1 to 18
   dock                         show the charging dock settings
   dock auto on|off             turn off on the dock, turn on when taken off
   dock sleep MINUTES           2.4 GHz: switch off after this time without input
   dock led on|off              dock light
   dock brightness N            dock light: 0, 25, 50, 75 or 100 percent
-  light                        the light region as JSON
-  light write FILE.json        change the light region; what the file leaves out stays
+  light json                   everything in the light region as JSON
+  light write FILE.json        change it that way; what the file leaves out stays
   light save|restore FILE.bin  the raw 511-byte region
 
 Backup:
@@ -75,7 +77,8 @@ Tools:
   batch "CMD" ["CMD"...]       run several commands in one session, e.g. batch "status" "profile dump 1 p1.json"
   rumble [LT RT L R MS]        vibration test (0-100 each, default 0 0 50 50 500)
   app-mode                     switch a controller in standard or advanced mode to app mode
-  xinput-mode                  ask the controller to leave app mode
+  xinput-mode                  leave app mode for the controller's own standard or advanced mode. Standard mode is
+                               no gamepad with the xone driver installed; app-mode brings it back
   dongle-guard [--power-cycle] root service for the 2.4 GHz dongle (bulwark-dongle-guard.service): finds it on
                                any port, keeps kernel drivers off its app mode and serves the pad as a virtual
                                gamepad while it is in app mode. --power-cycle: cut the port's power instead
@@ -89,9 +92,8 @@ Tools:
 
 FILE may be - for standard input.
 
-A command takes the controller away from games while it runs (the kernel driver xone/xpad is detached) and gives
-it back a few seconds later. Firmware 2.5.5 accepts one change per connection, so larger changes reconnect the
-controller several times. Do not unplug it meanwhile; if it happens anyway, run the same command again."#;
+A command takes the controller away from games while it runs (the kernel driver xone/xpad is detached). Afterwards the
+controller restarts and is back about three seconds later. If a change was interrupted, run the same command again."#;
 
 /// Errors of one command: a refusal (exit 3) or anything else (exit 1).
 enum CliError {
@@ -190,13 +192,40 @@ enum Effect {
     Overwrite,
 }
 
+fn lamp_effect_name(e: LampEffect) -> &'static str {
+    match e {
+        LampEffect::Off => "off",
+        LampEffect::Steady => "steady",
+        LampEffect::Breathe => "breathe",
+        LampEffect::Cycle => "cycle",
+    }
+}
+
+/// `light EFFECT [COLOUR] [SPEED]`
+fn change_lamp(l: &mut Lamp, effect: &str, how: &[&str]) -> Result<(), String> {
+    let all = [LampEffect::Off, LampEffect::Steady, LampEffect::Breathe, LampEffect::Cycle];
+    l.effect = all
+        .into_iter()
+        .find(|e| lamp_effect_name(*e) == effect)
+        .ok_or("usage: light [off|steady|breathe|cycle [COLOUR] [SPEED] | json | write FILE | save FILE | restore FILE]")?;
+    for arg in how {
+        match (parse_color(arg), arg.parse()) {
+            (Some(c), _) => l.color = c,
+            (None, Ok(speed)) if LAMP_SPEEDS.contains(&speed) => l.speed = speed,
+            _ => return Err(format!("{arg}: neither a colour (RRGGBB) nor a speed (1 to 18)")),
+        }
+    }
+    Ok(())
+}
+
 fn effect(a: &[&str]) -> Effect {
     match a {
         ["batch", cmds @ ..] => {
             let one = |c: &&str| effect(&c.split_whitespace().collect::<Vec<_>>());
             cmds.iter().map(one).max().unwrap_or(Effect::Query)
         }
-        ["profile", "write" | "restore", ..] | ["light", "write" | "restore", ..] | ["dock", _, ..] => Effect::Overwrite,
+        ["profile", "write" | "restore", ..] | ["dock", _, ..] => Effect::Overwrite,
+        ["light", "write" | "restore" | "off" | "steady" | "breathe" | "cycle", ..] => Effect::Overwrite,
         ["restore", ..] => Effect::Overwrite,
         ["profile", "switch", ..] | ["profile-index", _, ..] | ["usb-mode", _, ..] => Effect::Change,
         ["calibrate", ..] | ["xinput-mode", ..] => Effect::Change,
@@ -329,8 +358,7 @@ fn run_device_command(ctl: &mut Controller, args: &[String]) -> CliResult<Option
             eprintln!("{} is written", slot_name(slot));
         }
         ["xinput-mode", ..] => {
-            ctl.set_power_mode(0x05)?;
-            println!("asked the controller to leave app mode; it reconnects in XInput mode (100A) in ~2 s");
+            ctl.leave_app_mode()?; // takes effect when the session ends
         }
         ["profile", "restore", n, file, ..] => {
             let slot = parse_slot(n)?;
@@ -358,12 +386,29 @@ fn run_device_command(ctl: &mut Controller, args: &[String]) -> CliResult<Option
             ctl.write_light_image(&image, Some(&mut progress("writing")))?;
             eprintln!("light region written");
         }
-        ["light", ..] => {
+        ["light", "json", ..] => {
             let light = ctl.read_light(None)?;
             println!("{}", dump_pretty(&decode_light(&light).ok_or("the light region is too short")?));
         }
+        ["light", rest @ ..] => {
+            let mut lights = ctl.read_lights()?;
+            if let [effect, how @ ..] = rest {
+                change_lamp(&mut lights.lamp, effect, how)?;
+                ctl.write_lights(lights)?;
+                lights = ctl.read_lights()?;
+            }
+            let l = lights.lamp;
+            println!("effect        {}", lamp_effect_name(l.effect));
+            if matches!(l.effect, LampEffect::Steady | LampEffect::Breathe) {
+                println!("colour        {}", to_hex(&l.color, None));
+            }
+            if matches!(l.effect, LampEffect::Breathe | LampEffect::Cycle) {
+                println!("speed         {}", l.speed);
+            }
+        }
         ["dock", rest @ ..] => {
-            let mut d = ctl.read_dock()?;
+            let mut lights = ctl.read_lights()?;
+            let d = &mut lights.dock;
             match rest {
                 [] => {}
                 ["auto", v, ..] => d.auto_on_off = on_off(v)?,
@@ -382,8 +427,9 @@ fn run_device_command(ctl: &mut Controller, args: &[String]) -> CliResult<Option
                 }
                 _ => return Err("usage: dock [auto on|off | sleep MINUTES | led on|off | brightness N]".into()),
             }
+            let d = *d;
             if !rest.is_empty() {
-                ctl.write_dock(d)?;
+                ctl.write_lights(lights)?;
             }
             println!("auto on/off   {}", if d.auto_on_off { "on" } else { "off" });
             println!("sleep after   {} min", d.sleep_minutes);
@@ -435,15 +481,9 @@ fn run_device_command(ctl: &mut Controller, args: &[String]) -> CliResult<Option
     Ok(Some(0))
 }
 
-/// Ends the USB session. The controller leaves app mode by itself; unless `restore` is off, this waits for that and
-/// puts it back into the mode it was found in, so that the kernel driver has a working gamepad.
-fn end_session(ctl: Controller, restore: bool) {
+/// Ends the USB session and waits until the system has its gamepad back.
+fn end_session(ctl: Controller) {
     if !ctl.app_session_started() || ctl.info().simulated {
-        return;
-    }
-    if !restore {
-        drop(ctl);
-        mark_session_ended();
         return;
     }
     eprint!("giving the controller back…");
@@ -462,7 +502,6 @@ struct Options {
     backup: bool,
     unverified: bool,
     verbose: bool,
-    restore: bool,
 }
 
 fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
@@ -504,11 +543,11 @@ fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
             let list = scan_usb().unwrap_or_default();
             let wanted = |p: &str| o.device.as_deref().map_or(true, |d| d == p);
             if let Some(c) = list.iter().find(|c| c.mode.can_knock() && wanted(&c.path)) {
-                switch_to_app_mode(c)?;
-                println!("knock sent to {}; the controller reconnects in app mode in about a second", c.path);
+                stay_in_app_mode(c)?;
+                println!("the controller at {} is in app mode", c.path);
                 return Ok(0);
             }
-            println!("no controller in XInput mode found (see `list`)");
+            println!("no controller in standard or advanced mode found (see `list`)");
             return Ok(1);
         }
         ["dongle-guard", rest @ ..] => {
@@ -561,10 +600,6 @@ fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
         open_simulated_controller(!writable, o.sim_pid, false)
     } else {
         let opts = ControllerOptions { allow_unverified_profile_writes: o.unverified, ..Default::default() };
-        let wait = session_cooldown_remaining_ms();
-        if wait > 0 {
-            eprintln!("waiting {:.1} s for the controller to settle after the last session", wait as f64 / 1000.0);
-        }
         // A controller in standard or advanced mode is switched to app mode first, as the vendor app does.
         match open_usb_controller(writable, o.device.as_deref(), opts) {
             Ok(c) => c,
@@ -574,9 +609,6 @@ fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
             }
         }
     };
-    if args.iter().any(|a| a.contains("xinput-mode")) {
-        o.restore = false;
-    }
     if o.verbose {
         ctl.set_frame_handler(Some(Box::new(|f: &Frame| eprintln!("<< {}", gip::describe(f)))));
     }
@@ -615,7 +647,7 @@ fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
             }
         }
     })();
-    end_session(ctl, o.restore);
+    end_session(ctl);
     result
 }
 
@@ -629,7 +661,6 @@ fn main() -> ExitCode {
         backup: true,
         unverified: false,
         verbose: false,
-        restore: true,
     };
     let mut args = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -651,7 +682,6 @@ fn main() -> ExitCode {
             "--read-only" => o.read_only = true,
             "--no-backup" => o.backup = false,
             "--unverified-layout" => o.unverified = true,
-            "--no-restore" => o.restore = false,
             "-v" | "--verbose" => o.verbose = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -671,7 +701,7 @@ fn main() -> ExitCode {
     let rc = match run(&mut o, &args) {
         Ok(rc) => rc,
         Err(CliError::Refused(why)) => {
-            eprintln!("refused: {why}");
+            eprintln!("{why}");
             if why.contains("read-only") {
                 eprintln!("(raw commands that change the controller need --allow-writes)");
             }

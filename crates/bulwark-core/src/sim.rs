@@ -1,7 +1,6 @@
 //! An in-memory G7 Pro in GIP APP mode. It answers the command set exactly as captured from the real
 //! controller (protocol.rs): GIP 0x10 replies, request + 1 or 06, regions 1..5 (480 B) and 0x20 (511 B).
-//! Like the real one it has firmware 2.5.5 and takes one change per session (`Controller::renew_session`);
-//! `set_firmware("0251")` gives the older behaviour.
+//! `set_stuck()` puts it into the state from which the real one only recovers with a restart.
 
 use crate::codec::default_profile_image;
 use crate::devices::{find_model, Product, GAMESIR_VID};
@@ -14,6 +13,8 @@ use crate::protocol::{
 use crate::transport::{DeviceIdentity, Error, Result, Transport};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+const FIRMWARE: &str = "0255";
 
 pub struct SimulatedTransport {
     pid: u16,
@@ -31,7 +32,7 @@ pub struct SimulatedTransport {
     input: bool,
     sent: usize,
     start: Instant,
-    firmware: String,
+    stuck: bool,
     /// Writes and profile switches in this session
     changes: u32,
     sessions: u32,
@@ -74,7 +75,7 @@ impl SimulatedTransport {
             input: false,
             sent: 0,
             start: Instant::now(),
-            firmware: "0255".into(),
+            stuck: false,
             changes: 0,
             sessions: 1,
             unplug_after: None,
@@ -84,9 +85,11 @@ impl SimulatedTransport {
         }
     }
 
-    /// Four hex digits, e.g. "0251".
-    pub fn set_firmware(&mut self, version: &str) {
-        self.firmware = version.into();
+    /// Only one more change is answered; the second is carried out silently, and then everything gets "busy" until
+    /// the controller is restarted (hardware, 2026-12-17).
+    pub fn set_stuck(&mut self) {
+        self.stuck = true;
+        self.changes = 0;
     }
     /// The controller disappears after this many more changes.
     pub fn unplug_after(&mut self, changes: Option<u32>) {
@@ -103,13 +106,10 @@ impl SimulatedTransport {
     pub fn calibrations(&self) -> u32 {
         self.calibrations
     }
-    fn one_change(&self) -> bool {
-        self.firmware.as_str() >= "0255"
-    }
     /// Counts a change; false = carried out, but not answered.
     fn count_change(&mut self) -> bool {
         self.changes += 1;
-        !std::mem::take(&mut self.lose_answer) && (!self.one_change() || self.changes == 1)
+        !std::mem::take(&mut self.lose_answer) && (!self.stuck || self.changes == 1)
     }
 
     /// Emit a moving input report on every receive() that has nothing else queued.
@@ -173,8 +173,8 @@ impl Transport for SimulatedTransport {
         }
         let p = &f.payload;
         let change = matches!(p[0], cmd::WRITE_RANGE | cmd::SWITCH_PROFILE);
-        if self.one_change() && self.changes > 1 && !matches!(p[0], cmd::USB_MODE | cmd::STREAM_START) {
-            self.reply(vec![cmd::ACK, 0x01]); // busy until the session ends
+        if self.stuck && self.changes > 1 && !matches!(p[0], cmd::USB_MODE | cmd::STREAM_START) {
+            self.reply(vec![cmd::ACK, 0x01]);
             return Ok(());
         }
         if change && self.unplug_after == Some(0) {
@@ -228,12 +228,12 @@ impl Transport for SimulatedTransport {
             }
             cmd::VERSION => {
                 let mut r = vec![cmd::VERSION_REPLY];
-                r.extend(self.firmware.bytes().flat_map(|c| [c, 0]));
+                r.extend(FIRMWARE.bytes().flat_map(|c| [c, 0]));
                 self.reply(r);
             }
             // running GIP, stored advanced mode, picked on the controller: 23 is refused, as on hardware
-            cmd::USB_MODE if self.one_change() => self.reply(vec![cmd::USB_MODE_REPLY, 4, 8, 1, 8, 8]),
-            cmd::SET_USB_MODE if self.one_change() => self.reply(vec![cmd::SET_USB_MODE_REPLY, 1, 4, 8, 1, 8, 8]),
+            cmd::USB_MODE => self.reply(vec![cmd::USB_MODE_REPLY, 4, 8, 1, 8, 8]),
+            cmd::SET_USB_MODE => self.reply(vec![cmd::SET_USB_MODE_REPLY, 1, 4, 8, 1, 8, 8]),
             cmd::CALIBRATE => match (p.get(1), p.get(2)) {
                 (Some(&CAL_START), Some(&mask)) => self.calibrating = Some((mask, Instant::now())),
                 (Some(&CAL_FINISH), _) if self.calibrating.take().is_some() => self.calibrations += 1,
@@ -316,7 +316,7 @@ impl Transport for SimulatedTransport {
         DeviceIdentity {
             vid: GAMESIR_VID,
             pid: self.pid,
-            bcd_device: u16::from_str_radix(&self.firmware, 16).unwrap_or(0),
+            bcd_device: u16::from_str_radix(FIRMWARE, 16).unwrap_or(0),
             serial: "SIMULATED".into(),
             bus_path: "simulator".into(),
         }
@@ -333,6 +333,7 @@ impl Transport for SimulatedTransport {
         if self.unplug_after == Some(0) {
             return Err(Error::transport("the controller did not come back"));
         }
+        self.stuck = false;
         self.changes = 0;
         self.sessions += 1;
         self.stream = false;

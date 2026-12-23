@@ -7,7 +7,7 @@ use crate::widgets::*;
 use bulwark_core::codec::NAME_BYTES;
 use bulwark_core::devices::{link_name, Product};
 use bulwark_core::jsonx::{as_int, Json};
-use bulwark_core::light::{Dock, DOCK_BRIGHTNESS_STEPS};
+use bulwark_core::light::{LampEffect, Lights, DOCK_BRIGHTNESS_STEPS, LAMP_SPEEDS};
 use bulwark_core::names::*;
 use bulwark_core::protocol::*;
 use gtk::prelude::*;
@@ -19,8 +19,8 @@ use std::rc::Rc;
 pub enum Scope {
     /// The profile picked above the page
     Profile,
-    /// The dock settings, which all profiles share
-    Dock,
+    /// The light and dock settings, which all profiles share
+    Lights,
     /// The page has nothing to apply
     None,
 }
@@ -40,7 +40,7 @@ pub const PAGES: &[Page] = &[
     Page { id: "triggers", title: "Triggers", glyph: "trigger", scope: Scope::Profile, build: page_triggers },
     Page { id: "motion", title: "Motion", glyph: "motion", scope: Scope::Profile, build: page_motion },
     Page { id: "vibration", title: "Vibration", glyph: "vibration", scope: Scope::Profile, build: page_vibration },
-    Page { id: "dock", title: "Dock & standby", glyph: "dock", scope: Scope::Dock, build: page_dock },
+    Page { id: "lights", title: "Light & dock", glyph: "light", scope: Scope::Lights, build: page_lights },
     Page { id: "controller", title: "Controller", glyph: "controller", scope: Scope::None, build: page_controller },
     Page { id: "test", title: "Test", glyph: "test", scope: Scope::None, build: page_test },
 ];
@@ -386,6 +386,14 @@ fn button_controls(app: &Rc<App>, id: &str, label: &str) -> gtk::Box {
         &format!("KeyProfiles/{id}/key/toggleOnPress"),
         None,
     ));
+    options.append(&scale_row(
+        app,
+        "Turbo",
+        0,
+        50,
+        &format!("KeyProfiles/{id}/key/turbo"),
+        Some("Presses per second while held, 0 is off"),
+    ));
     let popover = gtk::Popover::new();
     popover.set_child(Some(&options));
     let more = gtk::MenuButton::new();
@@ -585,41 +593,68 @@ fn page_vibration(app: &Rc<App>) -> gtk::Widget {
     pg.upcast()
 }
 
-// ---- dock ---------------------------------------------------------------------------------------
+// ---- light and dock -----------------------------------------------------------------------------
 
-fn page_dock(app: &Rc<App>) -> gtk::Widget {
+const LAMP_EFFECTS: [LampEffect; 4] = [LampEffect::Off, LampEffect::Steady, LampEffect::Breathe, LampEffect::Cycle];
+
+fn page_lights(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
-    fn get(f: fn(&Dock) -> i64) -> Get {
-        Rc::new(move |a: &App| f(&a.model.borrow().dock))
+    fn get(f: fn(&Lights) -> i64) -> Get {
+        Rc::new(move |a: &App| f(&a.model.borrow().lights))
     }
-    fn set(f: fn(&mut Dock, i64)) -> Set {
-        Rc::new(move |a: &App, v: i64| f(&mut a.model.borrow_mut().dock, v))
+    fn set(f: fn(&mut Lights, i64)) -> Set {
+        Rc::new(move |a: &App, v: i64| f(&mut a.model.borrow_mut().lights, v))
     }
+    let only_with = |r: &gtk::Box, effects: &'static [LampEffect]| {
+        app.binder.set_visible(r, Rc::new(move |a: &App| effects.contains(&a.model.borrow().lights.lamp.effect)));
+    };
+
+    let (l, lb) = section("Light around the Xbox button");
+    pg.append(&l);
+    let effect = segmented(
+        app,
+        &labels(&["Off", "Steady", "Breathe", "Colour cycle"]),
+        get(|l| LAMP_EFFECTS.iter().position(|e| *e == l.lamp.effect).map_or(-1, |i| i as i64)),
+        set(|l, v| l.lamp.effect = LAMP_EFFECTS[v.clamp(0, 3) as usize]),
+    );
+    lb.append(&row("Effect", Some(w(&effect)), None));
+    let colour = colour_button(
+        app,
+        "Light around the Xbox button",
+        get(|l| l.lamp.color.iter().fold(0, |v, c| v << 8 | *c as i64)),
+        set(|l, v| l.lamp.color = [(v >> 16) as u8, (v >> 8) as u8, v as u8]),
+    );
+    let r = row("Colour", Some(w(&colour)), Some("A darker colour makes the light dimmer"));
+    only_with(&r, &[LampEffect::Steady, LampEffect::Breathe]);
+    lb.append(&r);
+    let (slow, fast) = (*LAMP_SPEEDS.start() as i64, *LAMP_SPEEDS.end() as i64);
+    let speed = scale(app, slow, fast, get(|l| l.lamp.speed as i64), set(|l, v| l.lamp.speed = v as u8));
+    let r = row("Speed", Some(w(&speed)), None);
+    only_with(&r, &[LampEffect::Breathe, LampEffect::Cycle]);
+    lb.append(&r);
+
     let (s, b) = section("Charging dock");
     pg.append(&s);
     b.append(&row(
         "Turn off on the dock",
-        Some(w(&toggle(app, get(|d| d.auto_on_off as i64), set(|d, v| d.auto_on_off = v != 0)))),
+        Some(w(&toggle(app, get(|l| l.dock.auto_on_off as i64), set(|l, v| l.dock.auto_on_off = v != 0)))),
         Some("And on again when it is taken off"),
     ));
-    b.append(&row("Light", Some(w(&toggle(app, get(|d| d.led as i64), set(|d, v| d.led = v != 0)))), None));
+    b.append(&row("Dock light", Some(w(&toggle(app, get(|l| l.dock.led as i64), set(|l, v| l.dock.led = v != 0)))), None));
     let steps: Vec<String> = DOCK_BRIGHTNESS_STEPS.iter().map(|s| format!("{s} %")).collect();
     let brightness = segmented(
         app,
         &steps,
-        get(|d| DOCK_BRIGHTNESS_STEPS.iter().position(|s| *s == d.brightness).map_or(-1, |i| i as i64)),
-        set(|d, v| d.brightness = DOCK_BRIGHTNESS_STEPS[v.clamp(0, 4) as usize]),
+        get(|l| DOCK_BRIGHTNESS_STEPS.iter().position(|s| *s == l.dock.brightness).map_or(-1, |i| i as i64)),
+        set(|l, v| l.dock.brightness = DOCK_BRIGHTNESS_STEPS[v.clamp(0, 4) as usize]),
     );
-    b.append(&row("Light brightness", Some(w(&brightness)), None));
+    b.append(&row("Dock light brightness", Some(w(&brightness)), None));
 
     let (p, pb) = section("Standby");
     pg.append(&p);
-    pb.append(&row(
-        "Turn off without input after",
-        Some(w(&scale(app, 1, 60, get(|d| d.sleep_minutes as i64), set(|d, v| d.sleep_minutes = v as u8)))),
-        Some("Minutes, on the wireless dongle"),
-    ));
-    app.binder.set_sensitive(&pg, Rc::new(|a: &App| a.model.borrow().dock_on_device.is_some()));
+    let minutes = scale(app, 1, 60, get(|l| l.dock.sleep_minutes as i64), set(|l, v| l.dock.sleep_minutes = v as u8));
+    pb.append(&row("Turn off without input after", Some(w(&minutes)), Some("Minutes, on the wireless dongle")));
+    app.binder.set_sensitive(&pg, Rc::new(|a: &App| a.model.borrow().lights_on_device.is_some()));
     pg.upcast()
 }
 
@@ -724,7 +759,7 @@ fn stick(live: &Live, right: bool, raw: bool) -> (f64, f64) {
             (live.stream.sticks[i] as f64 - 127.5) / 127.5
         }
     };
-    (one(i), one(i + 1))
+    (one(i), -one(i + 1)) // the stream counts downwards
 }
 
 fn page_test(app: &Rc<App>) -> gtk::Widget {
@@ -778,10 +813,12 @@ fn page_test(app: &Rc<App>) -> gtk::Widget {
 
     let (motion, mb) = section("Motion sensor");
     pg.append(&motion);
-    for (i, name) in ["Gyro X", "Gyro Y", "Gyro Z"].into_iter().enumerate() {
+    // Directions found by moving the controller (hardware, 2026-12-23)
+    let axes = [("Pitch", "To the right: front edge up"), ("Yaw", "To the right: turning left"), ("Roll", "To the right: leaning left")];
+    for (i, (name, direction)) in axes.into_iter().enumerate() {
         let live = app.live.clone();
         let bar = centre_bar(move || live.lock().unwrap().stream.gyro[i] as f64 / GYRO_LSB_PER_DPS / 500.0);
-        mb.append(&row(name, Some(w(&bar)), None));
+        mb.append(&row(name, Some(w(&bar)), Some(direction)));
         drawings.push(bar);
     }
     let accel = gtk::Label::new(None);
