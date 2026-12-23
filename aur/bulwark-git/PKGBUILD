@@ -2,7 +2,7 @@
 
 pkgname=bulwark-git
 _pkgname=bulwark
-pkgver=0.1.0_r0_ge2350b4
+pkgver=0.1.0_r1_g970ce96
 pkgrel=1
 pkgdesc='Configuration tool for the GameSir G7 Pro controller, over its cable or 2.4 GHz dongle (git version)'
 arch=('x86_64')
@@ -24,6 +24,8 @@ makedepends=(
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")
+# The release profile has no debug information, so a debug package would be empty.
+options=('!debug')
 install="$_pkgname.install"
 source=("$_pkgname::git+$url.git")
 sha256sums=('SKIP')
