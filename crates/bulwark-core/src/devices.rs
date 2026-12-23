@@ -1,5 +1,6 @@
 //! Device table recovered from GameSir Nexus 2.5.24.0 (REBUILD.md §3). Static analysis only.
 
+use crate::protocol::{PID_ADVANCED_FIRST, PID_ADVANCED_LAST};
 use std::sync::OnceLock;
 
 pub const GAMESIR_VID: u16 = 0x3537;
@@ -155,8 +156,17 @@ pub fn find_model(vid: u16, pid: u16) -> Option<&'static DeviceModel> {
         return None;
     }
     // Advanced (XInputHID) mode has its own PID range; show it as the plug-in model.
-    let pid = if (crate::protocol::PID_ADVANCED_FIRST..=crate::protocol::PID_ADVANCED_LAST).contains(&pid) { 0x100A } else { pid };
+    let pid = if (PID_ADVANCED_FIRST..=PID_ADVANCED_LAST).contains(&pid) { 0x100A } else { pid };
     device_table().iter().find(|m| m.pid == pid)
+}
+
+/// The 2.4 GHz dongle. Outside app mode it uses ids that a controller on the cable can have as well, but its own version
+/// is 1.xx and theirs 2.xx.
+pub fn is_dongle(vid: u16, pid: u16, bcd_device: u16) -> bool {
+    match pid {
+        0x0575 | 0x1022 | 0x100A | PID_ADVANCED_FIRST..=PID_ADVANCED_LAST => vid == GAMESIR_VID && bcd_device < 0x0200,
+        _ => find_model(vid, pid).is_some_and(|m| m.link == Link::Dongle),
+    }
 }
 
 pub fn product_name(p: Product) -> &'static str {

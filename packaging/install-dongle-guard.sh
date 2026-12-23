@@ -12,8 +12,7 @@ sed 's|@BINDIR@|/usr/local/bin|' "$here/data/bulwark-dongle-guard.service" > /et
 chmod 644 /etc/systemd/system/bulwark-dongle-guard.service
 udevadm control --reload
 udevadm trigger -s usb
-pkill -f 'bulwark-cli dongle-guard' || true
 systemctl daemon-reload
-systemctl enable --now bulwark-dongle-guard.service
+systemctl enable bulwark-dongle-guard.service
 systemctl restart bulwark-dongle-guard.service
 systemctl --no-pager --lines=3 status bulwark-dongle-guard.service || true

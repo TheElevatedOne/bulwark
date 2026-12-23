@@ -1,5 +1,5 @@
 [Unit]
-Description=Bulwark: keep kernel drivers off the GameSir 2.4 GHz dongle's app mode
+Description=Bulwark: virtual gamepad for the GameSir 2.4 GHz dongle
 Documentation=https://github.com/TheElevatedOne/bulwark
 
 [Service]

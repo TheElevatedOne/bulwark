@@ -34,7 +34,7 @@ in [REBUILD.md](REBUILD.md).
 | Controller | USB id | State |
 |---|---|---|
 | GameSir G7 Pro, cable | `3537:109B`, `100A`, `6700` | tested, firmware 2.5.5 |
-| GameSir G7 Pro, 2.4 GHz dongle | `3537:0575`, `1022`, `109C` | reading works with an extra service, see [below](#24-ghz-dongle) |
+| GameSir G7 Pro, 2.4 GHz dongle | `3537:0575`, `1022`, `100A`, `109C` | works like the cable with an extra service, see [below](#24-ghz-dongle) |
 | Other G7 models | – | in the device table, never tested |
 
 Bulwark does not update the controller's firmware.
@@ -88,8 +88,8 @@ sudo udevadm control --reload && sudo udevadm trigger
 ## Using it
 
 Plug the controller in with its cable and start **Bulwark**. It connects by itself, and **Apply** stores your changes
-on the controller. Games cannot see the controller while Bulwark is connected to it; close the window or press
-**Disconnect** and it is back about three seconds later. If you switched the controller to standard mode (View + X) and
+on the controller. Games get no input from it while Bulwark is connected; close the window or press **Disconnect** and it
+is back about three seconds later. If you switched the controller to standard mode (View + X) and
 it is no gamepad there, the `xone` driver is installed, which only knows app mode: connect once with Bulwark, or run
 `bulwark-cli app-mode`.
 
@@ -119,24 +119,34 @@ bulwark-cli --sim status                      # a simulated controller, no hardw
 The kernel drivers do not see the paddles (L4, R4, L5, R5), M and the motion sensor. `bulwark-cli bridge` makes them
 usable: it holds the controller and creates a virtual gamepad that has everything the real one has, with the paddles
 as paddles 1–4 and M and Share as extra buttons, plus a motion sensor device (accelerometer and gyro). Vibration is
-passed on. Ctrl+C ends it and gives the controller back to the kernel driver.
+passed on. Buttons that a profile maps to keyboard keys or mouse buttons work too; the controller sends those itself only
+in standard mode. Sticks and gyro as mouse or as keys do not work in the bridge. Ctrl+C ends it and gives the controller
+back to the kernel driver.
 
 ## 2.4 GHz dongle
 
-Without anything extra the dongle is a plain gamepad. To configure the controller through it, install the root service
-`bulwark-dongle-guard.service`:
+Without anything extra the dongle is a plain gamepad: no vibration, no paddles, no gyro. The root service
+`bulwark-dongle-guard.service` changes that:
 
 ```sh
 cargo build --release -p bulwark-cli
 sudo packaging/install-dongle-guard.sh
 ```
 
-The dongle's app mode must not reach the `xone` driver: xone resets every device it binds, a reset reboots the dongle,
-and the two loop forever. The service finds the dongle on whatever port it is plugged into and keeps kernel drivers
-off its app mode. Once in app mode the dongle stays there until it is replugged, and the service serves the controller
-as a virtual gamepad like `bulwark-cli bridge`.
+If you installed with `packaging/install.sh`, the service is there already:
+`sudo systemctl enable --now bulwark-dongle-guard.service`.
 
-Reading settings over the dongle was tested; writing was not, and neither was the installed service.
+As soon as the controller links, the service switches it to app mode and is its gamepad: the same virtual gamepad as
+from [`bulwark-cli bridge`](#back-paddles-and-gyro-for-games), with vibration, paddles, M, Share and gyro. Bulwark and
+`bulwark-cli` borrow the controller from the service, so everything works as on the cable, and the radio link stays up.
+The virtual gamepad stays too, it just gets no input meanwhile. The controller still switches itself off after the
+standby time (`bulwark-cli dock sleep`). Stopping the service makes it a plain gamepad again within a few seconds.
+
+The virtual gamepad appears 2 to 5 seconds after you switch the controller on. In app mode the dongle passes on about 190
+input reports per second at a polling rate of 250 Hz, and about 240 at 1000 Hz.
+
+The service needs root to reserve the USB port of the dongle, wherever it is plugged in. Otherwise the `xone` driver
+binds the dongle's app mode and resets it, which starts the dongle over, and the two loop for ever.
 
 ## Library
 

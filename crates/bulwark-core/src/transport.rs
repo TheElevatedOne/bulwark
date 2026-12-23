@@ -76,6 +76,8 @@ pub trait Transport: Send {
     }
     /// `close()` shall leave the controller in standard or advanced mode, even if it was found in app mode.
     fn leave_app_mode(&mut self) {}
+    /// `close()` shall restart the controller, even where it would not have to.
+    fn restart_at_end(&mut self) {}
     /// The simulator behind this transport, for tests and the GUI's dry-run mode.
     fn as_sim(&self) -> Option<&SimulatedTransport> {
         None

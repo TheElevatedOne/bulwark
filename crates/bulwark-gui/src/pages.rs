@@ -294,7 +294,9 @@ pub fn update_info(app: &App) {
     match app.ctl.borrow().as_ref() {
         None => rows.push((
             "Not connected",
-            "Plug the controller in with its cable. While Bulwark is connected to it, games cannot see it.".into(),
+            "Plug the controller in with its cable, or switch it on if you use the 2.4 GHz dongle. While Bulwark is connected to it, \
+             games get no input from it."
+                .into(),
         )),
         Some(c) => {
             let i = c.info();

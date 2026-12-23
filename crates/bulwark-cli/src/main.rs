@@ -1,6 +1,7 @@
 //! bulwark-cli: command line access to GameSir G7-family controllers.
 
 mod bridge;
+mod guard;
 mod live;
 
 use bulwark_core::codec::{decode_profile, encode_profile};
@@ -79,10 +80,8 @@ Tools:
   app-mode                     switch a controller in standard or advanced mode to app mode
   xinput-mode                  leave app mode for the controller's own standard or advanced mode. Standard mode is
                                no gamepad with the xone driver installed; app-mode brings it back
-  dongle-guard [--power-cycle] root service for the 2.4 GHz dongle (bulwark-dongle-guard.service): finds it on
-                               any port, keeps kernel drivers off its app mode and serves the pad as a virtual
-                               gamepad while it is in app mode. --power-cycle: cut the port's power instead
-                               to get the plain gamepad back (drops the pad's radio link)
+  dongle-guard                 the root service for the 2.4 GHz dongle (bulwark-dongle-guard.service): switches the
+                               controller to app mode when it links and is its gamepad, like bridge
   models                       print the known device table
   codec decode IMAGE.bin       offline: decode a 480-byte profile image to JSON
   codec encode JSON BASE OUT   offline: encode a JSON profile onto a base image, write OUT
@@ -92,8 +91,9 @@ Tools:
 
 FILE may be - for standard input.
 
-A command takes the controller away from games while it runs (the kernel driver xone/xpad is detached). Afterwards the
-controller restarts and is back about three seconds later. If a change was interrupted, run the same command again."#;
+A command takes the controller away from games while it runs. On the cable the controller restarts afterwards and is back
+about three seconds later; over the 2.4 GHz dongle its gamepad stays and goes on at once. If a change was interrupted, run
+the same command again."#;
 
 /// Errors of one command: a refusal (exit 3) or anything else (exit 1).
 enum CliError {
@@ -254,8 +254,8 @@ fn cmd_list() -> u8 {
             UsbMode::Gip => "app mode",
             UsbMode::XInput => "XInput mode",
             UsbMode::Advanced => "advanced mode",
-            UsbMode::DongleIdle => "dongle, not in app mode",
-            UsbMode::Other => "",
+            UsbMode::DongleIdle => "plain gamepad mode",
+            UsbMode::DongleAlone | UsbMode::Other => "",
         };
         let iface = c.interface.map(|i| format!("GIP interface {i}, ")).unwrap_or_default();
         println!(
@@ -356,6 +356,11 @@ fn run_device_command(ctl: &mut Controller, args: &[String]) -> CliResult<Option
             ctl.read_profile_image(slot, None)?;
             ctl.write_profile(slot, &p, Some(&mut progress("writing")))?;
             eprintln!("{} is written", slot_name(slot));
+        }
+        ["bridge" | "xinput-mode", ..] if ctl.info().model.is_some_and(|m| m.link == Link::Dongle) => {
+            return Err("over the 2.4 GHz dongle bulwark-dongle-guard.service does this: it keeps the controller in app \
+                        mode and is its virtual gamepad"
+                .into());
         }
         ["xinput-mode", ..] => {
             ctl.leave_app_mode()?; // takes effect when the session ends
@@ -550,46 +555,9 @@ fn run(o: &mut Options, args: &[String]) -> CliResult<u8> {
             println!("no controller in standard or advanced mode found (see `list`)");
             return Ok(1);
         }
-        ["dongle-guard", rest @ ..] => {
-            // Root service: keeps kernel drivers away from the 2.4 GHz dongle's app mode (see DongleGuard).
-            let mut guard = bulwark_core::usb::DongleGuard::default();
-            guard.power_cycle = rest.contains(&"--power-cycle");
-            if let Err(e) = guard.start() {
-                eprintln!("error: {e}");
-                return Ok(1);
-            }
-            eprintln!("bulwark dongle guard running");
-            // Every bridge start creates an input device, which desktops react to. Never do that in a tight loop.
-            let mut pause = std::time::Duration::from_secs(0);
-            let mut not_before = std::time::Instant::now();
-            loop {
-                for line in guard.tick() {
-                    eprintln!("{line}");
-                }
-                let target = if std::time::Instant::now() >= not_before { guard.bridge_target() } else { None };
-                if let Some(c) = target {
-                    let started = std::time::Instant::now();
-                    // The pad sits in app mode with no kernel driver: be its gamepad until somebody wants it.
-                    match bulwark_core::usb::UsbTransport::open(&c) {
-                        Ok(t) => {
-                            eprintln!("dongle at {}: app mode, serving it as a virtual gamepad", c.path);
-                            let mut ctl = Controller::new(Box::new(t), ControllerOptions::default());
-                            let r = bridge::run_until(&mut ctl, 0, bridge::Options::default(), &mut || guard.wanted_elsewhere());
-                            drop(ctl);
-                            eprintln!("dongle at {}: virtual gamepad stopped{}", c.path, r.err().map(|e| format!(" ({e})")).unwrap_or_default());
-                        }
-                        Err(e) => eprintln!("dongle at {}: {e}", c.path),
-                    }
-                    // A bridge that ends within a minute, for whatever reason, doubles the wait: 10 s .. 10 min.
-                    pause = if started.elapsed() < std::time::Duration::from_secs(60) {
-                        (pause * 2).clamp(std::time::Duration::from_secs(10), std::time::Duration::from_secs(600))
-                    } else {
-                        std::time::Duration::from_secs(0)
-                    };
-                    not_before = std::time::Instant::now() + pause.max(std::time::Duration::from_secs(2));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
+        ["dongle-guard", ..] => {
+            guard::run()?;
+            return Ok(0);
         }
         _ => {}
     }

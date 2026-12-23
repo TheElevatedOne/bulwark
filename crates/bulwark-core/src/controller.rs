@@ -228,16 +228,21 @@ impl Controller {
         }
     }
 
-    /// Reads incoming frames for up to `timeout_ms`, ACKing and dispatching them to the handler.
+    /// Waits up to `timeout_ms` for one incoming frame, ACKs it and dispatches it to the handler.
+    pub fn pump_one(&mut self, timeout_ms: u64) -> Result<()> {
+        self.keep_session_alive()?;
+        if let Some(f) = self.transport.receive(timeout_ms.min(KEEP_ALIVE_MS / 3) as i32)? {
+            self.handle_incoming(&f)?;
+            self.dispatch(&f);
+        }
+        Ok(())
+    }
+
+    /// Does the same with all frames for `timeout_ms`.
     pub fn pump(&mut self, timeout_ms: u64) -> Result<()> {
         let end = Instant::now() + ms(timeout_ms);
         loop {
-            self.keep_session_alive()?;
-            let wait = end.saturating_duration_since(Instant::now()).as_millis() as u64;
-            if let Some(f) = self.transport.receive(wait.min(KEEP_ALIVE_MS / 3) as i32)? {
-                self.handle_incoming(&f)?;
-                self.dispatch(&f);
-            }
+            self.pump_one(end.saturating_duration_since(Instant::now()).as_millis() as u64)?;
             if Instant::now() >= end {
                 return Ok(());
             }
@@ -498,8 +503,10 @@ impl Controller {
         self.calibrate(CAL_FINISH, 0)
     }
 
-    /// Ends the running calibration and keeps the stored one.
+    /// Ends the running calibration and keeps the stored one. The controller goes on measuring the motion sensor all the
+    /// same; it stops when it restarts at the end of the session (hardware, 2026-12-23).
     pub fn calibrate_cancel(&mut self) -> Result<()> {
+        self.transport.restart_at_end();
         self.calibrate(CAL_CANCEL, 0)
     }
 

@@ -141,6 +141,7 @@ fn self_test_device(app: &Rc<App>) -> u8 {
         return 1;
     }
     app.select_slot(4);
+    let image = app.ctl.borrow_mut().as_mut().and_then(|c| c.read_profile_image(4, None).ok());
     let old = app.model.borrow_mut().profile()["BasicInfo"]["ProfileName"].clone();
     let mut ok = true;
     for name in [json!("Bulwark self-test"), old] {
@@ -151,6 +152,9 @@ fn self_test_device(app: &Rc<App>) -> u8 {
         eprintln!("self-test: {}", text(app));
         ok &= app.connected() && !app.dirty(4);
     }
+    // The first change also fills in what the factory image leaves out (codec.rs).
+    let restored = image.zip(app.ctl.borrow_mut().as_mut()).map(|(image, c)| c.write_profile_image(4, &image, None));
+    ok &= matches!(restored, Some(Ok(())));
     app.disconnect(None);
     wait_for_job(app);
     eprintln!("self-test: {}", text(app));
@@ -202,7 +206,7 @@ fn activate(app: &Rc<App>) {
     if app.opt.dry_run {
         app.connect();
     } else {
-        app.status("Plug the controller in with its cable", false);
+        app.status("Plug the controller in with its cable or switch it on", false);
         app.start_scan(); // connects as soon as there is one
     }
     app.refresh_all();

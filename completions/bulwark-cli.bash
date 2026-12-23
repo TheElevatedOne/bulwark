@@ -24,7 +24,6 @@ _bulwark_cli() {
         case $cmd in
             monitor) opts="--json" ;;
             bridge) opts="--no-motion" ;;
-            dongle-guard) opts="--power-cycle" ;;
         esac
         COMPREPLY=($(compgen -W "$opts" -- "$cur"))
         return

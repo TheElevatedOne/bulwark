@@ -45,6 +45,5 @@ complete -c bulwark-cli -n '__fish_seen_subcommand_from usb-mode' -a 'standard a
 complete -c bulwark-cli -n '__fish_seen_subcommand_from monitor' -l json -d 'One JSON object per report'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from bridge' -a 'log' -d 'Print every button change'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from bridge' -l no-motion -d 'No motion sensor device'
-complete -c bulwark-cli -n '__fish_seen_subcommand_from dongle-guard' -l power-cycle -d 'Cut the port power instead of serving the pad'
 complete -c bulwark-cli -n '__fish_seen_subcommand_from profile codec backup restore' -F
 complete -c bulwark-cli -n '__fish_seen_subcommand_from light; and __fish_seen_subcommand_from write save restore' -F

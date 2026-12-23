@@ -13,8 +13,10 @@ the same C API (`libbulwark.so.0`, `bw_*`).
 - Added: guided calibration of sticks, triggers and motion sensor that can be cancelled.
 - Added: battery level, USB mode and live input with gyro and accelerometer (`bulwark-cli status`, `monitor`, and the
   GUI's test page).
-- Added: `bulwark-cli bridge`, a virtual gamepad with the back paddles, M and Share, and a motion sensor device.
-- Added: configuration over the 2.4 GHz dongle with the root service `bulwark-dongle-guard.service`.
+- Added: `bulwark-cli bridge`, a virtual gamepad with the back paddles, M and Share, and a motion sensor device. Buttons
+  mapped to keyboard keys or mouse buttons work with it.
+- Added: the 2.4 GHz dongle, with the root service `bulwark-dongle-guard.service`. It is the controller's gamepad with
+  vibration, paddles, M, Share and gyro, and lends it to Bulwark for changes without dropping the radio link.
 - Added: bash, zsh and fish completions, a desktop entry, AppStream metadata, an install script.
 - Changed: the GUI has a header bar and a sidebar and looks the way the system theme says. It connects by itself and
   stores changes when you press Apply; `--read-only` turns that off.

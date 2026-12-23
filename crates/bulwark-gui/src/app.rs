@@ -14,7 +14,7 @@ use bulwark_core::profile::{
     default_profile, export_profile, import_profile, normalize_profile, slot_name, PROFILE_SLOTS, SHIFT_SLOT,
 };
 use bulwark_core::protocol::{cmd, parse_input_report, parse_stream_report, InputState, StreamState, UsbModeStatus};
-use bulwark_core::usb::{scan_usb, UsbCandidate, UsbMode};
+use bulwark_core::usb::{scan_usb, UsbCandidate};
 use bulwark_core::{open_simulated_controller, open_usb_controller, Controller, ControllerOptions};
 use gtk::glib::{self, ControlFlow, Propagation, SourceId};
 use gtk::prelude::*;
@@ -449,8 +449,7 @@ impl App {
         found
     }
 
-    /// Watches the USB bus while disconnected. A controller on the cable is connected right away; over the dongle
-    /// that would interrupt a running game, so it waits for the button.
+    /// Watches the USB bus while disconnected and connects to a controller as soon as there is one.
     pub fn start_scan(self: &Rc<Self>) {
         if self.opt.dry_run || self.scan_source.borrow().is_some() {
             return;
@@ -467,7 +466,7 @@ impl App {
             }
             match app.rescan() {
                 None => app.keep_off.set(false),
-                Some(c) if !app.keep_off.get() && !c.via_dongle() && c.mode != UsbMode::Other => app.connect(),
+                Some(_) if !app.keep_off.get() => app.connect(),
                 Some(_) => {}
             }
             app.update_chrome();
@@ -522,7 +521,7 @@ impl App {
             m.slot = s.active.unwrap_or(1);
         }
         self.take_snapshot(s);
-        self.status("Connected. Games cannot see the controller until you disconnect or close Bulwark.", false);
+        self.status("Connected. Games get no input from the controller until you disconnect or close Bulwark.", false);
         if self.pump_source.borrow().is_none() {
             let weak = Rc::downgrade(self);
             let id = glib::timeout_add_local(Duration::from_millis(16), move || {

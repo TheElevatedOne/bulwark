@@ -5,5 +5,7 @@
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3537", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", TAG+="uaccess"
 
-# The 2.4 GHz dongle additionally needs bulwark-dongle-guard.service (root), which reserves the dongle's USB port so
-# that xone-wired never binds its app mode: packaging/install-dongle-guard.sh
+# The motion sensors of the virtual gamepad. systemd's own rules open only the gamepad itself to the logged-in user.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="GameSir G7 Pro (Bulwark) Motion Sensors", TAG+="uaccess"
+
+# The 2.4 GHz dongle also needs bulwark-dongle-guard.service (root): packaging/install-dongle-guard.sh

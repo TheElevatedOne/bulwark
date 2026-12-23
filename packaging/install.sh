@@ -19,6 +19,8 @@ install -Dm644 "$root/crates/bulwark-capi/include/bulwark/bulwark.h" "$d/include
 mkdir -p "$d/lib/pkgconfig"
 sed -e "s|@PREFIX@|$prefix|" -e "s|@VERSION@|$version|" "$root/data/bulwark.pc.in" > "$d/lib/pkgconfig/bulwark.pc"
 install -Dm644 "$root/udev/70-bulwark.rules" "$d/lib/udev/rules.d/70-bulwark.rules"
+mkdir -p "$d/lib/systemd/system" # for the 2.4 GHz dongle, off until it is enabled
+sed "s|@BINDIR@|$prefix/bin|" "$root/data/bulwark-dongle-guard.service" > "$d/lib/systemd/system/bulwark-dongle-guard.service"
 install -Dm644 "$root/data/bulwark.desktop" "$d/share/applications/bulwark.desktop"
 install -Dm644 "$root/data/io.github.theelevatedone.bulwark.metainfo.xml" \
     "$d/share/metainfo/io.github.theelevatedone.bulwark.metainfo.xml"

@@ -1,9 +1,11 @@
 //! Offline tests: framing, codecs, simulator, read-only guard. No hardware needed.
 
 use bulwark_core::codec::*;
-use bulwark_core::devices::Product;
+use bulwark_core::devices::{is_dongle, Product};
+use bulwark_core::dongle::*;
 use bulwark_core::gip::{self, Acknowledger, Frame, Sequencer};
 use bulwark_core::hex::from_hex;
+use bulwark_core::hostkeys::{HostKeys, RECORDS};
 use bulwark_core::jsonx::{dump, json_eq, Json, JsonExt};
 use bulwark_core::light::*;
 use bulwark_core::names::{device_target_code, device_target_id};
@@ -14,6 +16,7 @@ use bulwark_core::{open_simulated_controller, Error};
 use serde_json::json;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn golden_path(name: &str) -> String {
     format!("{}/../../tests/golden/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -663,4 +666,169 @@ fn settings_capture_3() {
     }
     let b = enc(&|q| *q.at("KeyProfiles").at("CRO").at("key").at("toggleOnPress") = json!(true));
     assert_eq!(b[0x07E], 1);
+}
+
+/// A new directory below cargo's own one for tests.
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn guard_decisions() {
+    use {Action::*, Client::*, OnPort::*};
+    // A controller links: the lone dongle, the plain gamepad, app mode. Later it is switched off.
+    assert_eq!(next_action(Alone, None, true, false), Configure);
+    assert_eq!(next_action(Alone, None, true, true), Wait);
+    assert_eq!(next_action(Plain, None, true, false), Switch);
+    assert_eq!(next_action(App, None, true, false), Serve);
+    assert_eq!(next_action(Nothing, None, true, false), Wait);
+    // A program asks for the controller, uses it and leaves. It gets no answer before app mode is reached, and as long
+    // as it has the controller the guard touches nothing, even if the program restarts it.
+    assert_eq!(next_action(Plain, Waiting, true, false), Switch);
+    for on in [Nothing, App] {
+        assert_eq!(next_action(on, Waiting, true, false), Answer);
+    }
+    for on in [Nothing, Plain, App] {
+        assert_eq!(next_action(on, Active, true, false), Wait);
+    }
+    // App mode was given up: it ends as a plain gamepad, and each last step is tried once.
+    assert_eq!(next_action(App, None, false, false), Restart);
+    assert_eq!(next_action(App, None, false, true), Wait);
+    assert_eq!(next_action(Plain, None, false, false), HandOver);
+    assert_eq!(next_action(Plain, None, false, true), Wait);
+    assert_eq!(next_action(Plain, Waiting, false, true), Answer);
+    // Something else is plugged into the port.
+    for client in [None, Waiting, Active] {
+        assert_eq!(next_action(Other, client, true, false), Release);
+    }
+}
+
+#[test]
+fn guard_gives_up() {
+    let after = |failures: u32, losses: u32| {
+        let mut t = Trouble::default();
+        (0..failures).for_each(|_| t.add(false));
+        (0..losses).for_each(|_| t.add(true));
+        t.works()
+    };
+    assert!(after(2, 5)); // switched off and on five times within a minute each
+    assert!(!after(3, 0) && !after(0, 6));
+}
+
+#[test]
+fn dongle_ports() {
+    let sysfs = test_dir("sysfs");
+    let plug = |port: &str, vid: u16, pid: u16, bcd: u16, address: u8| {
+        let dir = sysfs.join(port);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in [("idVendor", vid), ("idProduct", pid), ("bcdDevice", bcd)] {
+            std::fs::write(dir.join(name), format!("{value:04x}\n")).unwrap();
+        }
+        std::fs::write(dir.join("devnum"), format!("{address}\n")).unwrap();
+        let class: [u8; 3] = if matches!(pid, 0x109B | 0x109C) { [0xFF, 0x47, 0xD0] } else { [0xFF, 0x5D, 0x01] };
+        std::fs::write(dir.join("descriptors"), [&[9, 4, 0, 0, 2], &class[..], &[0]].concat()).unwrap();
+    };
+    plug("usb1", 0x1D6B, 0x0002, 0x0703, 1);
+    plug("1-2", 0x046D, 0xC547, 0x0402, 3);
+    plug("3-1", 0x3537, 0x1022, 0x0239, 4); // a controller with old firmware on the cable
+    plug("3-2", 0x3537, 0x109B, 0x0255, 5); // one on the cable in app mode
+    plug("3-3", 0x3537, 0x1004, 0x0110, 6); // another controller with the id that a white G7 Pro's dongle has
+    assert_eq!(look(&sysfs, "1-4"), (OnPort::Nothing, 0));
+    assert_eq!(find_dongle(&sysfs), None);
+    for (pid, bcd, on) in [
+        (0x0575, 0x0147, OnPort::Alone),
+        (0x1022, 0x0100, OnPort::Plain),
+        (0x100A, 0x0147, OnPort::Plain),
+        (0x6700, 0x0147, OnPort::Plain),
+        (0x109C, 0x0147, OnPort::App),
+    ] {
+        plug("1-4.2", 0x3537, pid, bcd, 9);
+        assert_eq!(look(&sysfs, "1-4.2"), (on, 9));
+        assert_eq!(find_dongle(&sysfs).as_deref(), Some("1-4.2"));
+    }
+    for port in ["1-2", "3-1", "3-2", "3-3"] {
+        assert_eq!(look(&sysfs, port).0, OnPort::Other, "{port}");
+    }
+    assert!(!is_dongle(0x3537, 0x100A, 0x0255) && !is_dongle(0x1234, 0x0575, 0x0147));
+    std::fs::remove_dir_all(sysfs).unwrap();
+}
+
+#[test]
+fn guard_socket() {
+    let dir = test_dir("guard");
+    let path = dir.join("guard.sock").to_string_lossy().into_owned();
+    assert!(GuardLink::ask_at(&path).is_err_and(|e| e.contains("not running")));
+    let mut guard = GuardSocket::open(&path).unwrap();
+    assert!(GuardSocket::open(&path).is_err_and(|e| e.contains("already running")));
+    assert_eq!(guard.client(), Client::None); // the second guard has left again
+
+    let ask = || {
+        let path = path.clone();
+        std::thread::spawn(move || GuardLink::ask_at(&path))
+    };
+    let wait_for = |guard: &mut GuardSocket, want: Client| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while guard.client() != want {
+            assert!(Instant::now() < end, "still not {want:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = ask();
+    wait_for(&mut guard, Client::Waiting);
+    guard.answer();
+    let first = first.join().unwrap().unwrap();
+    assert!(first.alive() && guard.client() == Client::Active);
+    let second = ask();
+    while !second.is_finished() {
+        assert_eq!(guard.client(), Client::Active);
+    }
+    assert!(second.join().unwrap().is_err_and(|e| e.contains("another Bulwark")));
+    drop(first);
+    wait_for(&mut guard, Client::None);
+    let third = ask();
+    wait_for(&mut guard, Client::Waiting);
+    guard.refuse("no such port");
+    assert_eq!(third.join().unwrap().err().as_deref(), Some("no such port"));
+    let third = ask();
+    wait_for(&mut guard, Client::Waiting);
+    guard.answer();
+    let third = third.join().unwrap().unwrap();
+    drop(guard);
+    assert!(!third.alive());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn host_keys() {
+    let base = golden("profile_factory");
+    assert!(HostKeys::new(&base[RECORDS]).is_empty());
+    // A on the A button, Left Shift + Tab on L4 until it is pressed again, the left mouse button ten times a second on LT.
+    let mut p = decode_profile(&base, Product::G7Pro).unwrap();
+    *p.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["KB_A"]);
+    *p.at("KeyProfiles").at("FL1").at("key") = json!({"mapKeys": ["KB_LSHIFT", "KB_TAB"], "toggleOnPress": true, "turbo": 0});
+    *p.at("KeyProfiles").at("L2").at("key") = json!({"mapKeys": ["MS_LEFT_CLICK"], "toggleOnPress": false, "turbo": 10});
+    *p.at("KeyProfiles").at("CIR").at("key").at("mapKeys") = json!(["TRI"]);
+    let mut keys = HostKeys::new(&encode_profile(&p, &base)[RECORDS]);
+    let code = |id| device_target_code(id).unwrap();
+    let state = |a: bool, b: bool, l4: bool, lt: bool| {
+        let raw = [0x0F | (a as u8) << 5 | (b as u8) << 6, (lt as u8) << 2, 0];
+        StreamState { raw_buttons: raw, extra: ExtraState { l4, ..Default::default() }, ..Default::default() }
+    };
+    let mut at = |ms: u64, s: StreamState| keys.held(&s, Duration::from_millis(ms));
+    let idle = state(false, false, false, false);
+    assert!(at(0, idle).is_empty());
+    assert!(at(10, state(false, true, false, false)).is_empty()); // B is Y, which the controller does by itself
+    assert_eq!(at(20, state(true, false, false, false)), [code("KB_A")]);
+    assert!(at(30, idle).is_empty());
+    let both = [code("KB_LSHIFT"), code("KB_TAB")];
+    for (ms, l4, held) in [(40, true, true), (50, true, true), (60, false, true), (70, true, false), (80, false, false)] {
+        assert_eq!(at(ms, state(false, false, l4, false)), if held { &both[..] } else { &[] }, "{ms}");
+    }
+    for (ms, down) in [(1000, true), (1049, true), (1050, false), (1099, false), (1100, true)] {
+        assert_eq!(!at(ms, state(false, false, false, true)).is_empty(), down, "{ms}");
+    }
+    assert!(at(1101, idle).is_empty());
 }

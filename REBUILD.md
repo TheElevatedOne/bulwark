@@ -941,37 +941,52 @@ re-checked on 2.5.5 yet. The user also recalibrated triggers, sticks and gyro (c
   restored byte-exact (backups in `~/gsn-capture/backup-linux-20261217`).
 - Opening the interface within ~1.5 s of xone's start-up floods `04 A0` identify frames; harmless so far.
 
-### 2.4 GHz dongle on Linux (2026-12-19, pad on firmware 2.5.5 with stored advanced mode)
+### 2.4 GHz dongle on Linux (2026-12-19 and 2026-12-23, controller on firmware 2.5.5, dongle 1.4.7)
 
-- Plug-in: `3537:0575` (bcd 1.47, "Xbox 360 Controller for Windows") for ~3 s, off the bus until the pad links, then
-  `3537:1022` (bcd 1.00): IF0 generic HID gamepad (123-byte descriptor, 4-byte rumble output without report ID), IF1
-  keyboard / consumer / mouse + vendor page 0xFFF0 (IN 0x10, IN 0x12, OUT 0x0F, 63 bytes). usbhid binds both; the pad
-  works as `/dev/input/js0`. No GIP interface, so no app mode and no `109C`.
-- Vendor report 0x0F: writes are accepted, no answer to `09`, `0B`, `04`, `21`, `F2`, bare or with a GIP-style header.
-- App-mode knock over the 4-byte rumble report: no re-enumeration for "gamesirapp" raw or scaled to 0..100, in bytes
-  0/1, 2/3, swapped or all four, with and without stop reports, 15 to 120 ms apart, repeated.
-- GameSir's driver helper only targets XUSB devices and HID PIDs 6700–68FF, so it has no path for 1022 either.
-- **Any USB reset reboots the dongle** to its base identity, so the kernel logs "device firmware changed" and
-  re-enumerates it. Seen 18:08–18:14: the SPICE client's auto-redirect (which resets the device) looped it as `100A`
-  (bcd 1.47, serial 001B90A641, "Xbox 360 Controller for Windows": the dongle's XInput identity, what Windows gets);
-  a usbfs reset of `1022` from Linux brought it back as **`109C`** (GIP, the pad's serial), which `xone-wired` then
-  resets in its probe (`usb_reset_device`, transport/wired.c:486) → endless 109C loop until the dongle is replugged.
-  So on Linux the dongle's GIP mode cannot coexist with xone-wired as it is, and usbredir cannot hold the dongle;
-  for a VM pass the port through (`usb-host,hostbus=…,hostport=…`), not the vendor/product ID.
-- **Way through (same evening):** reserve the dongle's hub port with usbfs `USBDEVFS_CLAIM_PORT`; the kernel then leaves
-  whatever appears there unconfigured and binds no driver. With the port reserved: usbfs reset of `1022` → `109C`
-  stays up; Bulwark sets configuration 1, gets the GIP announce and input reports, and `09` / `0B` / `04` / dock reads
-  answer (`09` gives `02550147` = pad + dongle firmware). No xone start-up needed beyond Bulwark's own power-on.
-- **Leaving app mode over the dongle:** nothing on the wire does it (session end, `F2` lapse, GIP power 05, USB reset:
-  still `109C`, even after minutes). Switching the hub port's power off and on does: cold start as `0575` (3 s), off
-  the bus until the pad links (3 s to 2 min seen), then `1022`, which the guard hands to usbhid.
-- `DongleGuard` (usb.rs) / `bulwark-cli dongle-guard` is that logic as a root service; it follows the dongle to any port
-  because the dongle always shows `0575` with drivers bound right after plug-in, before anything can go wrong.
-- The power cycle drops the pad's radio link (user: "it disconnects the controller"), so the guard's default is to
-  keep app mode and run the uinput bridge on it itself; clients ask for the device over `/run/bulwark/dongle-guard.sock`
-  (hold the connection = guard lets go). Tested as a user process with `BULWARK_GUARD_SOCKET`: session → guard serves
-  → second session interrupts it → guard resumes, no re-enumeration.
-- Not yet tried over the dongle: writes, real button presses through the bridge, the XUSB knock from `100A`.
+**Identities.** The dongle is another USB device for every state:
+
+| USB id | bcd | When | What |
+| --- | --- | --- | --- |
+| `3537:0575` | 1.47 | ~2.5 s after plug-in and after the link was lost, then off the bus | "Xbox 360 Controller for Windows"; has an XUSB interface, a knock on it does nothing |
+| `3537:1022` | 1.00 | the controller has linked | IF0 HID gamepad (123-byte descriptor, 4-byte rumble output without report ID; evdev shows no vibration, paddles or gyro), IF1 keyboard / consumer / mouse + vendor page 0xFFF0 (IN 0x10, IN 0x12, OUT 0x0F, 63 bytes) |
+| `3537:109C` | 1.47 | after a USB reset of `1022` if the controller is in app mode | one GIP interface, the controller's serial, the same protocol as on the cable |
+| `3537:100A` | 1.47 | after the reset if it is not, and on Windows | XInput; takes the "gamesirapp" knock like the one on the cable |
+
+- **Into app mode:** a usbfs reset of `1022`, right after the link (0 to 1500 ms make no difference). The controller
+  remembers app mode in standby and over a restart (`05 07`): then `109C` is there 1.7 s later and answers at once, 2.2 s after
+  the link. After a power-off, or `05 05` and `05 07`, the reset leads to `100A`; the XUSB knock works 200 ms later and
+  leads to `109C`, 4.2 s after the link.
+- What does not work on `1022`: the vendor report 0x0F takes writes, but there is no answer to `09`, `0B`, `04`, `21`, `F2`,
+  bare or with a GIP-style header; the "gamesirapp" knock over the 4-byte rumble report does nothing in any form (raw or
+  scaled to 0..100, bytes 0/1, 2/3, swapped or all four, with and without stop reports, 15 to 120 ms apart, repeated).
+  GameSir's driver helper only targets XUSB devices and HID PIDs 6700–68FF, so it has no path for `1022` either.
+- **The reset loop:** any USB reset of `109C` makes it enumerate as `109C` again ("device firmware changed"), and `xone-wired`
+  resets every GIP device in its probe (`usb_reset_device`, transport/wired.c:486), so the two loop until the dongle is
+  replugged. The way out is to reserve the hub port with usbfs `USBDEVFS_CLAIM_PORT` (root): the kernel then leaves whatever
+  appears there unconfigured and binds no driver, and Bulwark sets configuration 1 itself. SPICE's auto-redirect loops the
+  dongle the same way as `100A`; for a VM pass the port through (`usb-host,hostbus=…,hostport=…`), not the ids.
+- **Session start:** GIP power on (`05 00`) is needed. Without it the controller takes one change, answers every further
+  command with `06 01` (busy), and the gyro stands still. With it, any number of changes in a session.
+- **Out of app mode:** GIP power `05 07` (restart), as on the cable: `109C` leaves after 1.5 s, `0575` comes after 2.8 s, `1022`
+  after 6.4 s, the gamepad after 6.7 s, without a button press (more than 20 times). Everything else leaves it in `109C`:
+  the end of the session, no `F2` for minutes, `05 05`, a USB reset.
+- **Standby** counts in app mode too, also while the `F2` stream runs: the controller switches off after `dock sleep` minutes
+  without input, or right when a shorter time is set. The dongle then shows `0575` for 2.5 s and leaves the bus. Buttons and
+  sticks keep it awake (85 s of real use with a standby of 1 minute); a stick that only the gyro moves does not.
+- **Calibration:** `FE 02` ends the one of sticks and triggers. For the motion sensor the mode byte stays `10`; only a
+  restart clears it, so Bulwark restarts the controller after a cancelled calibration.
+- **Rates** (gyro on a stick, shaken by the vibration): the IN endpoint has bInterval 2, but the controller sends 250 packets
+  a second at report rate 250 Hz and 300 at 1000 Hz, 62 of them stream reports. That leaves 188 and 239 input reports, 4 ms
+  apart in the median. The virtual gamepad passes on every one.
+- Vibration, profile switch, whole profiles, light, dock settings and backup work as on the cable.
+
+**The service** (`bulwark-core/src/dongle.rs`, `bulwark-cli dongle-guard`): it follows the dongle to any port and keeps that
+port reserved. When a controller links it switches it to app mode and is its gamepad (`bridge.rs`). A program connects to
+`/run/bulwark/dongle-guard.sock`, gets one line, `ready` or the reason why not, and has the controller until it closes the
+connection; the virtual gamepad stays meanwhile. If app mode fails three times, or the controller is gone six times within
+a minute each, it is handed to the kernel as a plain gamepad until it has been off for ten seconds. Stopping the service
+makes it a plain gamepad as well. The guard of 2026-12-19 had a race: it released the port when a scan missed the dongle for a
+moment, which started the loop; the new one decides from one look at sysfs.
 
 ### Hardware results 2026-12-23 (cable, firmware 2.5.5)
 
@@ -1008,7 +1023,6 @@ takes any number of changes (checked with 4 to 30 in a row).
 ## 11. Open questions
 
 - Stick-centre fine-tune (`E2`): never sent.
-- Whether writes work over the 2.4 GHz dongle.
 - Target codes 29, 30, 33, 34, 0x9D–0xC7: accepted, without any output seen.
 
 ## 12. Appendix: where things are

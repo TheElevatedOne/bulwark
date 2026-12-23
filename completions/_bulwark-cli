@@ -74,7 +74,6 @@ _bulwark_cli() {
                 usb-mode) (( CURRENT == 2 )) && _values 'mode' standard advanced ;;
                 monitor) _values 'option' --json ;;
                 bridge) _values 'option' log --no-motion ;;
-                dongle-guard) _values 'option' --power-cycle ;;
                 batch) _describe 'command' cmds ;;
             esac ;;
     esac
