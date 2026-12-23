@@ -802,7 +802,7 @@ capture notes further down are older and partly guessed (their button records st
 - KEY, 7 bytes: `[turbo on][presses per second][mapped][t1][t2][t3][toggle]`; `mapped` is a flag (01), not a count.
   The firmware ignores a record with more than one target. Turbo needs a target, if only the button itself; without
   one the button sends nothing. Half a turbo period is rounded up to whole reports: at 250 Hz a value of 10 gives
-  104 ms per press, 100 gives 16 ms
+  104 ms per press, 100 gives 16 ms. Works on the triggers too. The toggle works with and without a target
 - DEADZONE, 5 bytes: `[on][begin][end][antiBegin][antiEnd]`
 - CURVE, 13 bytes: `[on][type][curvature]` + 5 points x, y; the first one is 0, 0
 - ADVANCE, 9 bytes: `[axisRatio][mouseDpi][outputType][cross]` + targets **up, down, left, right, outer ring**
@@ -999,6 +999,8 @@ takes any number of changes (checked with 4 to 30 in a row).
 - `07 05` makes the Shift layer active, `0B` then answers 5.
 - Calibration, with the passed parts in byte 27: triggers and sticks need all their bits before `FE 01 00`; motion sets
   its bit within 4.2 s when the controller lies still. `FE 02` ends the mode and keeps the old values.
+- The bridge was checked with real presses: paddles, M, Share, both sticks and a turbo trigger arrive at the virtual
+  gamepad, and vibration sent to it shows up in the accelerometer.
 - Xbox + Share for 3 s did nothing. View + X for 3 s switches 6700 ↔ 100A and sets `forced` in `22`; while that is set,
   `23` is refused with status 1.
 - Target codes 0xBE, 0xBF, 0xC0 and 0xC4 in profile 4 were left over from the code sweep of 2026-11-21.
