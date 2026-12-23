@@ -11,31 +11,36 @@ _bulwark_cli() {
     local -a cmds
     cmds=(
         'list:list GameSir USB devices and their mode'
-        'models:print the known device table'
+        'status:firmware, battery, active profile and USB mode'
+        'monitor:live sticks, buttons, gyro and battery'
+        'calibrate:guided calibration'
+        'usb-mode:show or set the USB mode for games'
+        'bridge:virtual gamepad with paddles, M, Share and motion sensor'
+        'profile:read, write, back up or switch a profile'
+        'dock:show or set the charging dock settings'
+        'light:the light region'
+        'backup:save everything the controller stores'
+        'restore:write a backup back'
+        'batch:run several commands in one session'
+        'rumble:vibration test'
+        'app-mode:switch the controller to app mode'
         'xinput-mode:ask the controller to leave app mode'
-        'app-mode:switch a controller in XInput mode to GIP app mode'
-        'info:firmware version, active profile'
-        'profile-index:show or switch the active profile (1-4)'
-        'profile:read, back up, restore or write a profile slot'
-        'light:the light region and dock settings'
+        'dongle-guard:root service for the 2.4 GHz dongle'
+        'models:print the known device table'
         'codec:offline profile image decode/encode'
         'read:raw range read'
         'raw:send one GIP 0x0F payload'
-        'rumble:vibration test'
         'sniff:print every frame the controller sends'
-        'dock:show or set the charging dock settings'
-        'calibrate:calibrate triggers, sticks or motion'
-        'bridge:virtual gamepad with paddles, M and Share'
-        'dongle-guard:root service for the 2.4 GHz dongle'
-        'batch:run several commands in one session'
     )
     _arguments -C \
         '--sim[use the built-in simulated G7 Pro]' \
         '--sim-pid[simulate another model]:product id (hex):' \
         '--device[USB bus path from list]:path:_bulwark_cli_devices' \
-        '--allow-writes[allow commands that change the controller]' \
+        '--read-only[refuse every command that changes the controller]' \
+        '--allow-writes[also let raw change the controller]' \
         '--unverified-layout[allow profile writes with an unverified layout]' \
-        '--no-restore[do not knock the controller back into app mode]' \
+        '--no-backup[do not save a backup before changing settings]' \
+        '--no-restore[leave the controller alone after a session]' \
         '(-v --verbose)'{-v,--verbose}'[print every GIP frame]' \
         '(- *)'{-h,--help}'[show help]' \
         '(- *)'{-V,--version}'[show the version]' \
@@ -47,13 +52,26 @@ _bulwark_cli() {
             case $words[1] in
                 profile)
                     case $CURRENT in
-                        2) _values 'action' dump image save restore write default check ;;
-                        3) if [[ $words[2] == check ]]; then _files; else _values 'slot' 1 2 3 4 5; fi ;;
+                        2) _values 'action' dump write switch save restore image default check ;;
+                        3) if [[ $words[2] == check ]]; then _files; else _values 'slot (5 = Shift layer)' 1 2 3 4 5; fi ;;
                         *) _files ;;
                     esac ;;
-                light) if (( CURRENT == 2 )); then _values 'action' save restore; else _files; fi ;;
+                dock)
+                    case $CURRENT in
+                        2) _values 'setting' auto sleep led brightness ;;
+                        3) case $words[2] in
+                               auto|led) _values 'state' on off ;;
+                               brightness) _values 'percent' 0 25 50 75 100 ;;
+                           esac ;;
+                    esac ;;
+                light) if (( CURRENT == 2 )); then _values 'action' write save restore; else _files; fi ;;
                 codec) if (( CURRENT == 2 )); then _values 'action' decode encode; else _files; fi ;;
-                profile-index) (( CURRENT == 2 )) && _values 'slot' 1 2 3 4 ;;
+                backup|restore) _files -/ ;;
+                calibrate) (( CURRENT == 2 )) && _values 'part' triggers sticks both motion ;;
+                usb-mode) (( CURRENT == 2 )) && _values 'mode' standard advanced ;;
+                monitor) _values 'option' --json ;;
+                bridge) _values 'option' log --no-motion ;;
+                dongle-guard) _values 'option' --power-cycle ;;
                 batch) _describe 'command' cmds ;;
             esac ;;
     esac

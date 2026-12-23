@@ -1,23 +1,56 @@
-//! The pages of the main window, mirroring Nexus' G7 Pro pages (REBUILD.md §7).
+//! The pages of the main window.
 
-use crate::app::{App, Get, Set};
+use crate::app::{App, Get, Live, Set};
 use crate::art::{draw_controller, Rgb, ART_SCHEME_NAMES};
+use crate::dialogs::CalibrationDialog;
 use crate::widgets::*;
 use bulwark_core::codec::NAME_BYTES;
 use bulwark_core::devices::{link_name, Product};
 use bulwark_core::jsonx::{as_int, Json};
+use bulwark_core::light::{Dock, DOCK_BRIGHTNESS_STEPS};
 use bulwark_core::names::*;
-use bulwark_core::profile::slot_name;
-use bulwark_core::protocol::{EXTRA_BUTTON_NAMES, INPUT_BUTTON_NAMES};
+use bulwark_core::protocol::*;
 use gtk::prelude::*;
+use gtk::{Align, Orientation};
 use std::rc::Rc;
 
+/// What the Apply button of the window writes while a page is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The profile picked above the page
+    Profile,
+    /// The dock settings, which all profiles share
+    Dock,
+    /// The page has nothing to apply
+    None,
+}
+
+pub struct Page {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub glyph: &'static str,
+    pub scope: Scope,
+    pub build: fn(&Rc<App>) -> gtk::Widget,
+}
+
+pub const PAGES: &[Page] = &[
+    Page { id: "home", title: "Home", glyph: "home", scope: Scope::Profile, build: page_home },
+    Page { id: "buttons", title: "Buttons", glyph: "buttons", scope: Scope::Profile, build: page_buttons },
+    Page { id: "sticks", title: "Sticks", glyph: "stick", scope: Scope::Profile, build: page_sticks },
+    Page { id: "triggers", title: "Triggers", glyph: "trigger", scope: Scope::Profile, build: page_triggers },
+    Page { id: "motion", title: "Motion", glyph: "motion", scope: Scope::Profile, build: page_motion },
+    Page { id: "vibration", title: "Vibration", glyph: "vibration", scope: Scope::Profile, build: page_vibration },
+    Page { id: "dock", title: "Dock & standby", glyph: "dock", scope: Scope::Dock, build: page_dock },
+    Page { id: "controller", title: "Controller", glyph: "controller", scope: Scope::None, build: page_controller },
+    Page { id: "test", title: "Test", glyph: "test", scope: Scope::None, build: page_test },
+];
+
 fn page() -> gtk::Box {
-    let p = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    p.set_margin_start(18);
-    p.set_margin_end(18);
-    p.set_margin_top(14);
-    p.set_margin_bottom(18);
+    let p = gtk::Box::new(Orientation::Vertical, 18);
+    p.set_margin_start(24);
+    p.set_margin_end(24);
+    p.set_margin_top(18);
+    p.set_margin_bottom(24);
     p
 }
 
@@ -37,73 +70,87 @@ fn drop_row(app: &Rc<App>, label: &str, opts: &[&str], path: &str, hint: Option<
     row(label, Some(w(&dropdown(app, &labels(opts), json_get(path), json_set(path, false), false))), hint)
 }
 
-/// Index-over-ids accessors for a string id at `path` (index 0 when the id is not in the list).
-fn id_accessors(path: &str, ids: Rc<Vec<String>>) -> (Get, Set) {
-    let (p1, p2, ids2) = (path.to_string(), path.to_string(), ids.clone());
-    let get: Get = Rc::new(move |app: &App| {
-        let mut m = app.model.borrow_mut();
-        let id = m.resolve(&p1).as_str().unwrap_or("").to_string();
-        ids.iter().position(|i| *i == id).unwrap_or(0) as i64
-    });
-    let set: Set = Rc::new(move |app: &App, v: i64| {
-        let mut m = app.model.borrow_mut();
-        *m.resolve(&p2) = Json::from(ids2[v.max(0) as usize].clone());
-    });
-    (get, set)
+/// Shows `widget` only while the value at `path` is one of `values`.
+fn only_when(app: &Rc<App>, widget: &gtk::Box, path: &str, values: &'static [i64]) {
+    let get = json_get(path);
+    app.binder.set_visible(widget, Rc::new(move |a: &App| values.contains(&get(a))));
 }
 
-/// Map-target dropdown over a string id. `first` is the label of index 0 (the `empty_id`).
-fn target_drop(app: &Rc<App>, path: &str, first: &str, empty_id: &str, controller_only: bool) -> gtk::DropDown {
-    let mut ids = vec![empty_id.to_string()];
-    let mut names = vec![first.to_string()];
-    for t in map_targets() {
-        if (controller_only && t.group != TargetGroup::Controller) || t.id == empty_id {
-            continue;
+/// Which mapping targets a dropdown offers.
+#[derive(Clone, Copy, PartialEq)]
+enum Targets {
+    All,
+    /// Only what is on the controller, e.g. as the button that turns the gyro on
+    Controller,
+}
+
+/// The target list of a dropdown: `first` (id, label), the targets, and a last entry for a code that Bulwark has no
+/// name for. That one is only shown; picking it changes nothing.
+struct TargetList {
+    ids: Vec<String>,
+    names: Vec<String>,
+}
+
+impl TargetList {
+    fn new(first: (&str, &str), which: Targets) -> Rc<TargetList> {
+        let (mut ids, mut names) = (vec![first.0.to_string()], vec![first.1.to_string()]);
+        for t in map_targets() {
+            let offered = which == Targets::All || t.group == TargetGroup::Controller;
+            if !offered || t.id == first.0 || device_target_code(t.id).is_none() {
+                continue;
+            }
+            let prefix = match t.group {
+                TargetGroup::Keyboard => "Key: ",
+                TargetGroup::Mouse => "Mouse: ",
+                _ => "",
+            };
+            ids.push(t.id.to_string());
+            names.push(format!("{prefix}{}", t.label));
         }
-        if device_target_code(t.id).is_none() {
-            continue; // code not known yet: could not be written
-        }
-        let prefix = match t.group {
-            TargetGroup::Keyboard => "Keyboard: ",
-            TargetGroup::Mouse => "Mouse: ",
-            _ => "",
-        };
-        ids.push(t.id.to_string());
-        names.push(format!("{prefix}{}", t.label));
+        names.push("Set on the controller".into());
+        Rc::new(TargetList { ids, names })
     }
-    let (get, set) = id_accessors(path, Rc::new(ids));
-    dropdown(app, &names, get, set, true)
+
+    fn index(&self, id: Option<&str>) -> i64 {
+        match id.filter(|i| !i.is_empty()) {
+            None => 0,
+            Some(id) => self.ids.iter().position(|i| i == id).unwrap_or(self.ids.len()) as i64,
+        }
+    }
+
+    fn id(&self, index: i64) -> Option<&str> {
+        self.ids.get(index.max(0) as usize).map(String::as_str)
+    }
 }
 
-/// Mapping dropdown for one button's first target (empty mapKeys = the button's own function).
+/// Dropdown over a target id stored as a string at `path`. `first` is the entry for "nothing".
+fn target_drop(app: &Rc<App>, path: &str, first: (&str, &str), which: Targets) -> gtk::DropDown {
+    let list = TargetList::new(first, which);
+    let (p1, p2, l1, l2) = (path.to_string(), path.to_string(), list.clone(), list.clone());
+    let get: Get = Rc::new(move |app: &App| l1.index(app.model.borrow_mut().resolve(&p1).as_str()));
+    let set: Set = Rc::new(move |app: &App, v: i64| {
+        if let Some(id) = l2.id(v) {
+            *app.model.borrow_mut().resolve(&p2) = Json::from(id);
+        }
+    });
+    dropdown(app, &list.names, get, set, true)
+}
+
+/// What a button does: its own function or one other target.
 fn map_drop(app: &Rc<App>, key: &str) -> gtk::DropDown {
-    let mut ids = vec![String::new()];
-    let mut names = vec!["Default".to_string()];
-    for t in map_targets() {
-        if device_target_code(t.id).is_none() {
-            continue;
-        }
-        let prefix = match t.group {
-            TargetGroup::Keyboard => "Key: ",
-            TargetGroup::Mouse => "Mouse: ",
-            _ => "",
-        };
-        ids.push(t.id.to_string());
-        names.push(format!("{prefix}{}", t.label));
-    }
-    let ids = Rc::new(ids);
+    let list = TargetList::new(("", "Default"), Targets::All);
     let path = format!("KeyProfiles/{key}/key/mapKeys");
-    let (p1, p2, ids1) = (path.clone(), path, ids.clone());
+    let (p1, p2, l1, l2) = (path.clone(), path, list.clone(), list.clone());
     let get: Get = Rc::new(move |app: &App| {
         let mut m = app.model.borrow_mut();
-        let first = m.resolve(&p1).get(0).and_then(|v| v.as_str()).map(str::to_string);
-        first.and_then(|f| ids1.iter().position(|i| *i == f)).unwrap_or(0) as i64
+        l1.index(m.resolve(&p1).get(0).and_then(|v| v.as_str()))
     });
     let set: Set = Rc::new(move |app: &App, v: i64| {
-        let mut m = app.model.borrow_mut();
-        *m.resolve(&p2) = if v <= 0 { Json::Array(vec![]) } else { Json::Array(vec![Json::from(ids[v as usize].clone())]) };
+        let Some(id) = l2.id(v) else { return };
+        let keys = if id.is_empty() { vec![] } else { vec![Json::from(id)] };
+        *app.model.borrow_mut().resolve(&p2) = Json::Array(keys);
     });
-    dropdown(app, &names, get, set, true)
+    dropdown(app, &list.names, get, set, true)
 }
 
 /// Hair trigger as one choice: 0 off, 1 adaptive, 2 fixed.
@@ -128,46 +175,63 @@ fn hair_accessors(base: &str) -> (Get, Set) {
     (get, set)
 }
 
-fn deadzone_section(app: &Rc<App>, pg: &gtk::Box, owner: &str) {
-    let (s, b) = section("DEADZONE", Some("stick"));
-    pg.append(&s);
+fn response_section(app: &Rc<App>, pg: &gtk::Box, owner: &str) {
+    let columns = gtk::Box::new(Orientation::Horizontal, 18);
+    pg.append(&columns);
+    let (s, b) = section("Response");
+    s.set_hexpand(true);
+    columns.append(&s);
     let dz = |k: &str| format!("{owner}/deadzone/{k}");
     b.append(&row(
         "Dead zone",
         Some(w(&range_slider(app, 0, 100, &dz("beginDeadzone"), &dz("endDeadzone")))),
-        Some("No output below the start; full output above the end"),
+        Some("No output before the start, full output after the end"),
     ));
     b.append(&row(
-        "Anti dead zone",
+        "Output range",
         Some(w(&range_slider(app, 0, 100, &dz("beginAntiDeadzone"), &dz("endAntiDeadzone")))),
-        Some("Output range once the dead zone is passed (for games with their own dead zone)"),
+        Some("Raise the start for games with a dead zone of their own"),
     ));
-}
-
-fn curve_section(app: &Rc<App>, pg: &gtk::Box, owner: &str) {
-    let (s, b) = section("RESPONSE CURVE", Some("curve"));
-    pg.append(&s);
     let type_path = format!("{owner}/curve/type");
     let curvature = format!("{owner}/curve/curvature");
-    b.append(&row(
-        "Curve",
-        Some(w(&dropdown(app, &labels(CURVE_TYPE_NAMES), json_get(&type_path), json_set(&type_path, false), false))),
-        Some("Custom: drag the three points"),
-    ));
-    let curv = scale(app, 0, 100, json_get(&curvature), json_set(&curvature, false));
-    let tget = json_get(&type_path);
-    app.binder.set_sensitive(&curv, Rc::new(move |a: &App| matches!(tget(a), 1 | 2)));
-    b.append(&row("Curvature", Some(w(&curv)), Some("Concave / convex and S-curve strength")));
-    let editor = curve_editor(app, owner);
-    editor.set_halign(gtk::Align::Start);
-    b.append(&editor);
+    b.append(&drop_row(app, "Curve", CURVE_TYPE_NAMES, &type_path, Some("Custom: drag the three points")));
+    let bend = scale_row(app, "Bend", 0, 100, &curvature, Some("50 is straight"));
+    only_when(app, &bend, &type_path, &[1, 2]);
+    b.append(&bend);
+    let editor = gtk::Frame::new(None);
+    editor.set_valign(Align::End);
+    editor.set_child(Some(&curve_editor(app, owner)));
+    columns.append(&editor);
+}
+
+/// Targets for the four directions and the outer ring, for a stick or the gyro used as buttons.
+fn direction_rows(app: &Rc<App>, body: &gtk::Box, advance: &str) {
+    let out = format!("{advance}/outputType");
+    let overlap = scale_row(
+        app,
+        "Direction overlap",
+        0,
+        100,
+        &format!("{advance}/cross"),
+        Some("0: four directions, 50: eight, 100: diagonals only"),
+    );
+    only_when(app, &overlap, &out, &[3]);
+    body.append(&overlap);
+    for (label, dir) in
+        [("Up", "up"), ("Down", "under"), ("Left", "left"), ("Right", "right"), ("Outer ring", "outline")]
+    {
+        let path = format!("{advance}/wheelMapping/{dir}");
+        let r = row(label, Some(w(&target_drop(app, &path, ("", "Nothing"), Targets::All))), None);
+        only_when(app, &r, &out, &[3]);
+        body.append(&r);
+    }
 }
 
 fn controller_art(app: &Rc<App>, width: i32, height: i32) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
-    area.add_css_class("bw-art");
     area.set_content_width(width);
     area.set_content_height(height);
+    area.set_halign(Align::Center);
     let weak = Rc::downgrade(app);
     area.set_draw_func(move |a, cr, w, h| {
         let Some(app) = weak.upgrade() else { return };
@@ -177,104 +241,18 @@ fn controller_art(app: &Rc<App>, width: i32, height: i32) -> gtk::DrawingArea {
     app.binder.redraw(area)
 }
 
-// ---- overview -----------------------------------------------------------------------------------
+// ---- home ---------------------------------------------------------------------------------------
 
-/// Home: a dashboard of cards in three columns (left: vibration, triggers; centre: controller, sticks, profile;
-/// right: motion, controller info, extra buttons), like the original app's main screen.
-pub fn page_overview(app: &Rc<App>) -> gtk::Widget {
-    let pg = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    pg.add_css_class("bw-dashboard");
-    pg.set_homogeneous(true);
-    let col: Vec<gtk::Box> = (0..3)
-        .map(|_| {
-            let c = gtk::Box::new(gtk::Orientation::Vertical, 14);
-            c.set_hexpand(true);
-            pg.append(&c);
-            c
-        })
-        .collect();
-    let mo = |k: &str| format!("BasicInfo/motor/{k}");
-    let dz = |side: &str, k: &str| {
-        if side == "L2" || side == "R2" {
-            format!("KeyProfiles/{side}/deadzone/{k}")
-        } else {
-            format!("Sticks/{side}/deadzone/{k}")
-        }
-    };
+fn page_home(app: &Rc<App>) -> gtk::Widget {
+    let pg = page();
+    pg.append(&controller_art(app, 420, 280));
 
-    // ---- left column
-    let (vib, vb) = section("VIBRATION", Some("vibration"));
-    col[0].append(&vib);
-    for (label, key) in
-        [("Left grip", "leftMotor"), ("Right grip", "rightMotor"), ("Left trigger", "ltMotor"), ("Right trigger", "rtMotor")]
-    {
-        vb.append(&compact(scale_row(app, label, 0, 4, &mo(key), None)));
-    }
-    let (trg, tb) = section("TRIGGERS", Some("trigger"));
-    col[0].append(&trg);
-    for t in ["L2", "R2"] {
-        let l = gtk::Label::new(Some(if t == "L2" { "LT" } else { "RT" }));
-        l.add_css_class("bw-subtitle");
-        l.set_xalign(0.0);
-        tb.append(&l);
-        tb.append(&compact(row(
-            "Dead zone",
-            Some(w(&range_slider(app, 0, 100, &dz(t, "beginDeadzone"), &dz(t, "endDeadzone")))),
-            None,
-        )));
-        let (get, set) = hair_accessors(&format!("KeyProfiles/{t}/hairTrigger"));
-        tb.append(&compact(row("Hair trigger", Some(w(&segmented(app, &labels(HAIR_TRIGGER_NAMES), get, set))), None)));
-    }
-
-    // ---- centre column
-    let art = controller_art(app, 330, 220);
-    art.set_halign(gtk::Align::Center);
-    col[1].append(&art);
-    let model = gtk::Label::new(Some("G7 PRO"));
-    model.add_css_class("bw-model");
-    col[1].append(&model);
-    {
-        let get: Get = Rc::new(|app: &App| {
-            let s = app.model.borrow().art_scheme.clone();
-            ART_SCHEME_NAMES.iter().position(|n| *n == s).unwrap_or(0) as i64
-        });
-        let set: Set = Rc::new(|app: &App, v: i64| {
-            let i = (v.max(0) as usize).min(ART_SCHEME_NAMES.len() - 1);
-            app.model.borrow_mut().art_scheme = ART_SCHEME_NAMES[i].to_string();
-            app.save_settings();
-        });
-        let colours = dropdown(app, &labels(ART_SCHEME_NAMES), get, set, false);
-        colours.set_tooltip_text(Some("Colours of the drawing. Automatic follows the connected controller's edition."));
-        colours.set_halign(gtk::Align::Center);
-        col[1].append(&colours);
-    }
-    let (sticks, sb) = section("STICKS", Some("stick"));
-    col[1].append(&sticks);
-    let sgrid = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    for side in ["Left", "Right"] {
-        let sc = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let l = gtk::Label::new(Some(if side == "Left" { "LEFT STICK" } else { "RIGHT STICK" }));
-        l.add_css_class("bw-subtitle");
-        l.set_xalign(0.0);
-        sc.append(&l);
-        sc.append(&compact(row(
-            "Dead zone",
-            Some(w(&range_slider(app, 0, 100, &dz(side, "beginDeadzone"), &dz(side, "endDeadzone")))),
-            None,
-        )));
-        sc.append(&compact(row(
-            "Anti dead zone",
-            Some(w(&range_slider(app, 0, 100, &dz(side, "beginAntiDeadzone"), &dz(side, "endAntiDeadzone")))),
-            None,
-        )));
-        sgrid.append(&sc);
-    }
-    sb.append(&sgrid);
-    let (prof, pb) = section("PROFILE", Some("profile"));
-    col[1].append(&prof);
+    let (prof, pb) = section("Profile");
+    pg.append(&prof);
     let name_entry = gtk::Entry::new();
     name_entry.set_max_length(NAME_BYTES as i32);
-    name_entry.set_hexpand(true);
+    name_entry.set_width_chars(26);
+    name_entry.set_placeholder_text(Some("No name"));
     {
         let weak = Rc::downgrade(app);
         name_entry.connect_changed(move |e| {
@@ -282,92 +260,53 @@ pub fn page_overview(app: &Rc<App>) -> gtk::Widget {
             if app.binder.updating() {
                 return;
             }
-            let t = e.text().to_string();
-            {
-                let mut m = app.model.borrow_mut();
-                let n = m.resolve("BasicInfo/ProfileName");
-                if n.as_str() == Some(t.as_str()) {
-                    return;
-                }
-                *n = Json::from(t);
-            }
+            *app.model.borrow_mut().resolve("BasicInfo/ProfileName") = Json::from(e.text().as_str());
             app.model_changed();
         });
     }
-    pb.append(&compact(row("Name", Some(w(&name_entry)), Some("At most 32 characters (ASCII)"))));
+    pb.append(&row("Name", Some(w(&name_entry)), None));
     let _ = app.pw.name_entry.set(name_entry);
-    let rr = "BasicInfo/extend/reportRate";
-    pb.append(&compact(row(
-        "Report rate",
-        Some(w(&segmented(app, &labels(REPORT_RATE_NAMES), json_get(rr), json_set(rr, false)))),
+    let rate = "BasicInfo/extend/reportRate";
+    pb.append(&row(
+        "Polling rate",
+        Some(w(&segmented(app, &labels(REPORT_RATE_NAMES), json_get(rate), json_set(rate, false)))),
         None,
-    )));
+    ));
 
-    // ---- right column
-    let (mot, mb) = section("MOTION", Some("motion"));
-    col[2].append(&mot);
-    mb.append(&compact(drop_row(app, "Turn on", MOTION_ACTIVATE_NAMES, "Motion/Aim/activateBehavior", None)));
-    mb.append(&compact(row(
-        "Activation",
-        Some(w(&target_drop(app, "Motion/Aim/triggerKey", "None", "NC", true))),
-        None,
-    )));
-    mb.append(&compact(drop_row(app, "Output as", MOTION_OUTPUT_NAMES, "Motion/Aim/advanceMap/outputType", None)));
-    let (info, ib) = section("CONTROLLER", Some("controller"));
-    col[2].append(&info);
+    let (info, ib) = section("Controller");
+    pg.append(&info);
     let grid = gtk::Grid::new();
-    grid.set_column_spacing(18);
-    grid.set_row_spacing(4);
+    grid.set_column_spacing(24);
+    grid.set_row_spacing(6);
     ib.append(&grid);
     let _ = app.pw.info_grid.set(grid);
-    let (extra, eb) = section("EXTRA BUTTONS", Some("buttons"));
-    col[2].append(&extra);
-    for (key, label) in [("FL1", "L4 (back)"), ("FR1", "R4 (back)"), ("FL2", "L5 (shoulder)"), ("FR2", "R5 (shoulder)")] {
-        eb.append(&compact(row(label, Some(w(&map_drop(app, key))), None)));
-    }
     pg.upcast()
 }
 
-pub fn update_overview(app: &App) {
+/// The controller summary on the home page, the profile name and the USB mode.
+pub fn update_info(app: &App) {
     let Some(grid) = app.pw.info_grid.get() else { return };
     while let Some(c) = grid.first_child() {
         grid.remove(&c);
     }
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let m = app.model.borrow();
+    let mut rows: Vec<(&str, String)> = Vec::new();
     match app.ctl.borrow().as_ref() {
-        None => {
-            rows.push(("Status".into(), "not connected — press Connect".into()));
-            rows.push((
-                "Note".into(),
-                "Connecting detaches the kernel driver (xone/xpad); the controller is unavailable to games until \
-                 you disconnect."
-                    .into(),
-            ));
-        }
+        None => rows.push((
+            "Not connected",
+            "Plug the controller in with its cable. While Bulwark is connected to it, games cannot see it.".into(),
+        )),
         Some(c) => {
             let i = c.info();
-            rows.push(("Model".into(), i.model.map_or("unknown", |m| m.name).into()));
-            if let Some(m) = i.model {
-                rows.push(("Edition".into(), m.edition.into()));
-            }
-            rows.push(("Connection".into(), i.model.map_or("?", |m| link_name(m.link)).into()));
-            rows.push((
-                "USB IDs".into(),
-                format!("{:04x}:{:04x}  (bcdDevice {:04x})", i.identity.vid, i.identity.pid, i.identity.bcd_device),
-            ));
-            let fw = app.firmware.borrow();
-            if !fw.is_empty() {
-                rows.push(("Firmware".into(), fw.clone()));
-            }
-            rows.push(("Mode".into(), "GIP app mode".into()));
-            let active = app.model.borrow().active_slot;
-            rows.push(("Active profile".into(), active.map_or("?".into(), slot_name)));
+            rows.push(("Model", i.model.map_or("Unknown".into(), |m| format!("{} {}", m.name, m.edition))));
+            rows.push(("Connection", i.model.map_or("Unknown", |m| link_name(m.link)).into()));
+            rows.push(("Firmware", firmware_name(&m.firmware)));
+            rows.push(("Active profile", m.active_slot.map_or("Unknown".into(), |s| m.title(s))));
         }
     }
     for (r, (k, v)) in rows.iter().enumerate() {
-        let kl = gtk::Label::new(Some(k));
-        kl.add_css_class("bw-key");
-        kl.set_xalign(0.0);
+        let kl = note(k);
+        kl.set_valign(Align::Start);
         let vl = gtk::Label::new(Some(v));
         vl.set_xalign(0.0);
         vl.set_wrap(true);
@@ -375,111 +314,163 @@ pub fn update_overview(app: &App) {
         grid.attach(&kl, 0, r as i32, 1, 1);
         grid.attach(&vl, 1, r as i32, 1, 1);
     }
-    if let Some(e) = app.pw.name_entry.get() {
-        let name = app.model.borrow_mut().resolve("BasicInfo/ProfileName").as_str().unwrap_or("").to_string();
-        if name != e.text().as_str() {
-            app.binder.quietly(|| e.set_text(&name));
-        }
+    if let Some(l) = app.pw.usb_mode_label.get() {
+        l.set_text(&match m.usb_mode {
+            Some(u) => usb_mode_name(u.stored).to_string(),
+            None => "unknown".into(),
+        });
+    }
+    let name = m.profiles[m.slot]["BasicInfo"]["ProfileName"].as_str().unwrap_or("").to_string();
+    drop(m);
+    if let Some(e) = app.pw.name_entry.get().filter(|e| e.text().as_str() != name) {
+        app.binder.quietly(|| e.set_text(&name));
     }
 }
 
 // ---- buttons ------------------------------------------------------------------------------------
 
-/// Buttons: the controller drawing in the middle and a "maps to" choice for every input around it, in the order the
-/// inputs sit on the controller (left side on the left, right side on the right), like the original app.
-pub fn page_buttons(app: &Rc<App>) -> gtk::Widget {
+/// The controller drawing in the middle and a choice for every input around it, in the order the inputs sit on the
+/// controller.
+fn page_buttons(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
-    let label = |id: &str| profile_keys().iter().find(|k| k.id == id).map_or(id.to_string(), |k| k.label.to_string());
-    let (map, body) = section("BUTTON MAPPING", Some("buttons"));
+    let (map, body) = section("What each button does");
     pg.append(&map);
-    let cols = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    let cols = gtk::Box::new(Orientation::Horizontal, 18);
     body.append(&cols);
     let column = |ids: &[&str]| {
-        let c = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let c = gtk::Box::new(Orientation::Vertical, 6);
         c.set_hexpand(true);
-        c.set_valign(gtk::Align::Center);
+        c.set_valign(Align::Center);
         for id in ids {
-            c.append(&compact(row(&label(id), Some(w(&map_drop(app, id))), None)));
+            let label = profile_keys().iter().find(|k| k.id == *id).map_or(*id, |k| k.label);
+            c.append(&compact(row(label, Some(w(&button_controls(app, id, label))), None)));
         }
         c
     };
     cols.append(&column(&["L2", "L1", "FL2", "L3", "Up", "Under", "Left", "Right", "FL1", "Sel", "Camera"]));
-    let mid = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    mid.set_valign(gtk::Align::Center);
-    mid.append(&controller_art(app, 330, 220));
-    mid.append(&note(
-        "Default = the button keeps its own function. One target per button (keys, mouse buttons or another \
-         controller input); the G7 Pro has no turbo.",
-    ));
-    cols.append(&mid);
+    let art = controller_art(app, 210, 140);
+    art.set_valign(Align::Center);
+    cols.append(&art);
     cols.append(&column(&["R2", "R1", "FR2", "TRI", "CIR", "CRO", "SQU", "R3", "FR1", "Sta", "PS"]));
 
-    let (lay, lb) = section("LAYOUT", Some("layout"));
+    let (lay, lb) = section("Layout");
     pg.append(&lay);
+    lb.append(&switch_row(
+        app,
+        "Nintendo layout",
+        "BasicInfo/extend/xinputAbxyChange",
+        Some("Swaps A with B and X with Y"),
+    ));
     lb.append(&switch_row(app, "Swap left stick and D-pad", "BasicInfo/extend/swapLS2DPad", None));
-    lb.append(&switch_row(app, "D-pad diagonal lock", "BasicInfo/extend/dpadDiagonalLockEnable", None));
+    lb.append(&switch_row(
+        app,
+        "No D-pad diagonals",
+        "BasicInfo/extend/dpadDiagonalLockEnable",
+        Some("Only one direction at a time"),
+    ));
     pg.upcast()
+}
+
+/// Target dropdown plus a button for the rarely used options of one input.
+fn button_controls(app: &Rc<App>, id: &str, label: &str) -> gtk::Box {
+    let bx = gtk::Box::new(Orientation::Horizontal, 0);
+    bx.add_css_class("linked");
+    bx.append(&map_drop(app, id));
+    let options = gtk::Box::new(Orientation::Vertical, 6);
+    let title = gtk::Label::new(Some(label));
+    title.add_css_class("heading");
+    options.append(&title);
+    options.append(&switch_row(
+        app,
+        "Hold until pressed again",
+        &format!("KeyProfiles/{id}/key/toggleOnPress"),
+        None,
+    ));
+    let popover = gtk::Popover::new();
+    popover.set_child(Some(&options));
+    let more = gtk::MenuButton::new();
+    more.set_icon_name("view-more-symbolic");
+    more.set_tooltip_text(Some("More options"));
+    more.set_popover(Some(&popover));
+    bx.append(&more);
+    bx
 }
 
 // ---- sticks -------------------------------------------------------------------------------------
 
-pub fn page_sticks(app: &Rc<App>) -> gtk::Widget {
+fn page_sticks(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
     let weak = Rc::downgrade(app);
-    pg.append(&side_switcher(&["LEFT STICK", "RIGHT STICK"], move |i| {
+    pg.append(&side_switcher(&["Left stick", "Right stick"], move |i| {
         if let Some(app) = weak.upgrade() {
             app.model.borrow_mut().stick_side = if i == 0 { "Left" } else { "Right" };
             app.refresh_all();
         }
     }));
-    deadzone_section(app, &pg, "Sticks/$stick");
-    curve_section(app, &pg, "Sticks/$stick");
+    response_section(app, &pg, "Sticks/$stick");
 
-    let (s, b) = section("OUTPUT", Some("stick"));
-    pg.append(&s);
-    b.append(&switch_row(
-        app,
-        "Raw trajectory",
-        "Sticks/$stick/rawEnabled",
-        Some("Off: circular outer edge. On: raw square-ish edge, easier diagonals."),
-    ));
-    b.append(&drop_row(
-        app,
-        "Joystick resolution",
-        STICK_RESOLUTION_NAMES,
-        "BasicInfo/extend/stickResolution",
-        Some("G7 Pro only. Applies to both sticks."),
-    ));
     let am = |k: &str| format!("Sticks/$stick/advanceMap/{k}");
-    b.append(&drop_row(
-        app,
-        "Output as",
-        STICK_OUTPUT_NAMES,
-        &am("outputType"),
-        None,
-    ));
-    b.append(&scale_row(app, "X/Y sensitivity ratio", 0, 100, &am("axisRatio"), Some("50 = equal, 0 = only X, 100 = only Y")));
-    let overlap = scale(app, 0, 100, json_get(&am("cross")), json_set(&am("cross"), false));
-    let out = json_get(&am("outputType"));
-    app.binder.set_sensitive(&overlap, Rc::new(move |a: &App| out(a) == 3));
-    b.append(&row(
-        "Direction overlap",
-        Some(w(&overlap)),
-        Some("With direction buttons as output: 0 = four directions, 50 = eight, 100 = diagonals only"),
-    ));
-    b.append(&scale_row(app, "Mouse speed", 0, 100, &am("mouseDpi"), None));
+    let (s, b) = section("Output");
+    pg.append(&s);
+    b.append(&drop_row(app, "Use as", STICK_OUTPUT_NAMES, &am("outputType"), None));
+    direction_rows(app, &b, "Sticks/$stick/advanceMap");
+    let speed = scale_row(app, "Mouse speed", 0, 100, &am("mouseDpi"), None);
+    only_when(app, &speed, &am("outputType"), &[4]);
+    b.append(&speed);
+    b.append(&scale_row(app, "X/Y balance", 0, 100, &am("axisRatio"), Some("50: equal, 0: only X, 100: only Y")));
     b.append(&switch_row(app, "Invert X", &am("reverseHorizontal"), None));
     b.append(&switch_row(app, "Invert Y", &am("reverseVertical"), None));
+    b.append(&switch_row(
+        app,
+        "Raw range",
+        "Sticks/$stick/rawEnabled",
+        Some("Keeps the corners instead of a round edge"),
+    ));
+
+    let (both, bb) = section("Both sticks");
+    pg.append(&both);
+    bb.append(&drop_row(app, "Resolution", STICK_RESOLUTION_NAMES, "BasicInfo/extend/stickResolution", None));
+    pg.upcast()
+}
+
+// ---- triggers -----------------------------------------------------------------------------------
+
+fn page_triggers(app: &Rc<App>) -> gtk::Widget {
+    let pg = page();
+    let weak = Rc::downgrade(app);
+    pg.append(&side_switcher(&["Left trigger", "Right trigger"], move |i| {
+        if let Some(app) = weak.upgrade() {
+            app.model.borrow_mut().trigger_side = if i == 0 { "L2" } else { "R2" };
+            app.refresh_all();
+        }
+    }));
+    response_section(app, &pg, "KeyProfiles/$trigger");
+
+    let (s, b) = section("Hair trigger");
+    pg.append(&s);
+    let base = "KeyProfiles/$trigger/hairTrigger";
+    let (get, set) = hair_accessors(base);
+    b.append(&row(
+        "Mode",
+        Some(w(&segmented(app, &labels(HAIR_TRIGGER_NAMES), get.clone(), set))),
+        Some("Adaptive: releases as soon as the trigger moves back. Fixed: at a fixed point"),
+    ));
+    let range = row(
+        "Range",
+        Some(w(&range_slider(app, 1, 100, &format!("{base}/beginRange"), &format!("{base}/endRange")))),
+        None,
+    );
+    app.binder.set_visible(&range, Rc::new(move |a: &App| get(a) != 0));
+    b.append(&range);
     pg.upcast()
 }
 
 // ---- motion -------------------------------------------------------------------------------------
 
-pub fn page_motion(app: &Rc<App>) -> gtk::Widget {
+fn page_motion(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
-    pg.append(&note("Gyro aiming (G7 Pro). Aim and Tilt are two set-ups; only one can be switched on at a time."));
     let weak = Rc::downgrade(app);
-    pg.append(&side_switcher(&["AIM", "TILT"], move |i| {
+    pg.append(&side_switcher(&["Aim", "Tilt"], move |i| {
         if let Some(app) = weak.upgrade() {
             app.model.borrow_mut().motion_side = if i == 0 { "Aim" } else { "Tilt" };
             app.refresh_all();
@@ -487,87 +478,85 @@ pub fn page_motion(app: &Rc<App>) -> gtk::Widget {
     }));
     let m = |k: &str| format!("Motion/$motion/{k}");
     let am = |k: &str| format!("Motion/$motion/advanceMap/{k}");
-    let (s, b) = section("ACTIVATION", Some("motion"));
+    let (s, b) = section("Gyro");
     pg.append(&s);
-    b.append(&not_yet(drop_row(app, "Mode", MOTION_MODE_NAMES, &m("mappingType"), None)));
-    b.append(&drop_row(app, "Turn on", MOTION_ACTIVATE_NAMES, &m("activateBehavior"), None));
-    b.append(&row("Activation button", Some(w(&target_drop(app, &m("triggerKey"), "None", "NC", true))), None));
     b.append(&drop_row(
         app,
-        "Horizontal from",
+        "Turn on",
+        MOTION_ACTIVATE_NAMES,
+        &m("activateBehavior"),
+        Some("Aim follows how fast you turn the controller, Tilt how far. Only one of them can be on"),
+    ));
+    let button = row(
+        "Activation button",
+        Some(w(&target_drop(app, &m("triggerKey"), ("NC", "None"), Targets::Controller))),
+        None,
+    );
+    only_when(app, &button, &m("activateBehavior"), &[1, 2]);
+    b.append(&button);
+    b.append(&drop_row(app, "Use as", MOTION_OUTPUT_NAMES, &am("outputType"), None));
+    direction_rows(app, &b, "Motion/$motion/advanceMap");
+    let speed = scale_row(app, "Mouse speed", 0, 100, &am("mouseDpi"), None);
+    only_when(app, &speed, &am("outputType"), &[4]);
+    b.append(&speed);
+    b.append(&drop_row(
+        app,
+        "Left and right by",
         MOTION_ORIENTATION_NAMES,
         &m("orientation"),
-        Some("Tilt takes yaw or roll only"),
+        Some("Yaw: turning, roll: tilting sideways. Tilt takes one of them only"),
     ));
+    b.append(&scale_row(app, "X/Y balance", 0, 100, &am("axisRatio"), Some("50: equal, 0: only X, 100: only Y")));
+    b.append(&switch_row(app, "Invert yaw", &am("reverseHorizontal_Yaw"), None));
+    b.append(&switch_row(app, "Invert roll", &am("reverseHorizontal"), None));
+    b.append(&switch_row(app, "Invert up and down", &am("reverseVertical"), None));
 
-    let (o, ob) = section("OUTPUT", Some("stick"));
-    pg.append(&o);
-    ob.append(&drop_row(app, "Output as", MOTION_OUTPUT_NAMES, &am("outputType"), None));
-    ob.append(&scale_row(app, "Mouse speed (DPI)", 0, 100, &am("mouseDpi"), None));
-    ob.append(&scale_row(app, "X/Y sensitivity ratio", 0, 100, &am("axisRatio"), None));
-    // Confirmed by capture: Aim has invert yaw and invert Y, Tilt has invert X and invert Y (codec.rs).
-    for (label, key, side) in [("Invert X (roll)", "reverseHorizontal", "Tilt"), ("Invert yaw", "reverseHorizontal_Yaw", "Aim")] {
-        let path = am(key);
-        let sw = toggle(app, json_get(&path), json_set(&path, true));
-        app.binder.set_sensitive(&sw, Rc::new(move |a: &App| a.model.borrow().motion_side == side));
-        ob.append(&row(label, Some(w(&sw)), Some(if side == "Aim" { "Aim only" } else { "Tilt only" })));
-    }
-    ob.append(&switch_row(app, "Invert Y", &am("reverseVertical"), None));
-
-    deadzone_section(app, &pg, "Motion/$motion");
-    curve_section(app, &pg, "Motion/$motion");
+    response_section(app, &pg, "Motion/$motion");
+    let (both, bb) = section("Aim and Tilt");
+    pg.append(&both);
+    bb.append(&switch_row(
+        app,
+        "Fast mode",
+        "BasicInfo/extend/sensorQuickMode",
+        Some("On: one gyro at 1000 Hz. Off: two gyros at 500 Hz"),
+    ));
     app.binder.set_sensitive(&pg, Rc::new(|a: &App| a.product() == Product::G7Pro));
-    pg.upcast()
-}
-
-// ---- triggers -----------------------------------------------------------------------------------
-
-pub fn page_triggers(app: &Rc<App>) -> gtk::Widget {
-    let pg = page();
-    let weak = Rc::downgrade(app);
-    pg.append(&side_switcher(&["LEFT TRIGGER", "RIGHT TRIGGER"], move |i| {
-        if let Some(app) = weak.upgrade() {
-            app.model.borrow_mut().trigger_side = if i == 0 { "L2" } else { "R2" };
-            app.refresh_all();
-        }
-    }));
-    deadzone_section(app, &pg, "KeyProfiles/$trigger");
-    curve_section(app, &pg, "KeyProfiles/$trigger");
-
-    let (s, b) = section("HAIR TRIGGER", Some("trigger"));
-    pg.append(&s);
-    let base = "KeyProfiles/$trigger/hairTrigger";
-    let (get, set) = hair_accessors(base);
-    b.append(&row(
-        "Mode",
-        Some(w(&dropdown(app, &labels(HAIR_TRIGGER_NAMES), get.clone(), set, false))),
-        Some("Adaptive: re-triggers as soon as the trigger moves back down. Fixed: triggers at a fixed point."),
-    ));
-    for (label, key, min, max) in [("Range start", "beginRange", 1, 99), ("Range end", "endRange", 2, 100)] {
-        let path = format!("{base}/{key}");
-        let sc = scale(app, min, max, json_get(&path), json_set(&path, false));
-        let g = get.clone();
-        app.binder.set_sensitive(&sc, Rc::new(move |a: &App| g(a) != 0));
-        b.append(&row(label, Some(w(&sc)), None));
-    }
     pg.upcast()
 }
 
 // ---- vibration ----------------------------------------------------------------------------------
 
-pub fn page_vibration(app: &Rc<App>) -> gtk::Widget {
+fn page_vibration(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
     let mo = |k: &str| format!("BasicInfo/motor/{k}");
-    let (s, b) = section("STRENGTH", Some("vibration"));
+    let (s, b) = section("Vibration strength");
     pg.append(&s);
-    b.append(&scale_row(app, "Left grip", 0, 4, &mo("leftMotor"), Some("0 = off")));
-    b.append(&scale_row(app, "Right grip", 0, 4, &mo("rightMotor"), None));
-    b.append(&scale_row(app, "Left trigger", 0, 4, &mo("ltMotor"), None));
-    b.append(&scale_row(app, "Right trigger", 0, 4, &mo("rtMotor"), None));
+    for (label, key) in
+        [("Left grip", "leftMotor"), ("Right grip", "rightMotor"), ("Left trigger", "ltMotor"), ("Right trigger", "rtMotor")]
+    {
+        b.append(&row(
+            label,
+            Some(w(&segmented(app, &labels(MOTOR_LEVEL_NAMES), json_get(&mo(key)), json_set(&mo(key), false)))),
+            None,
+        ));
+    }
+    let buttons = gtk::Box::new(Orientation::Horizontal, 6);
+    for (label, triggers) in [("Grips", false), ("Triggers", true)] {
+        let btn = gtk::Button::with_label(label);
+        let weak = Rc::downgrade(app);
+        btn.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.test_rumble(triggers);
+            }
+        });
+        app.binder.set_sensitive(&btn, Rc::new(|a: &App| a.connected()));
+        buttons.append(&btn);
+    }
+    b.append(&row("Try it", Some(w(&buttons)), None));
 
-    let (t, tb) = section("TRIGGER VIBRATION", Some("trigger"));
+    let (t, tb) = section("Trigger vibration");
     pg.append(&t);
-    let modes = labels(&["From the game", "Force (stronger the deeper you press)", "Sync with grips"]);
+    let modes = labels(&["From the game", "Stronger the deeper you press", "Same as the grips"]);
     for side in ["lt", "rt"] {
         let f = mo(&format!("{side}MotorForcibly"));
         let sy = mo(&format!("{side}MotorSync"));
@@ -590,129 +579,250 @@ pub fn page_vibration(app: &Rc<App>) -> gtk::Widget {
         tb.append(&row(
             if side == "lt" { "Left trigger" } else { "Right trigger" },
             Some(w(&dropdown(app, &modes, get, set, false))),
-            Some("Force and sync override the game's trigger vibration"),
+            None,
         ));
     }
-
-    let (x, xb) = section("TRY IT", Some("vibration"));
-    pg.append(&x);
-    let bx = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    for (label, triggers) in [("Try grip vibration", false), ("Try trigger vibration", true)] {
-        let btn = gtk::Button::with_label(label);
-        let weak = Rc::downgrade(app);
-        btn.connect_clicked(move |_| {
-            if let Some(app) = weak.upgrade() {
-                app.test_rumble(triggers);
-            }
-        });
-        app.binder.set_sensitive(&btn, Rc::new(|a: &App| a.can_send_commands()));
-        bx.append(&btn);
-    }
-    xb.append(&bx);
-    xb.append(&note("Plays the levels above for 0.6 s using the standard GIP rumble message."));
     pg.upcast()
 }
 
-// ---- button test --------------------------------------------------------------------------------
+// ---- dock ---------------------------------------------------------------------------------------
 
-pub fn page_test(app: &Rc<App>) -> gtk::Widget {
+fn page_dock(app: &Rc<App>) -> gtk::Widget {
     let pg = page();
-    let hint = note("");
-    pg.append(&hint);
-    let _ = app.pw.input_hint.set(hint);
-    let (s, b) = section("STICKS AND TRIGGERS", Some("stick"));
+    fn get(f: fn(&Dock) -> i64) -> Get {
+        Rc::new(move |a: &App| f(&a.model.borrow().dock))
+    }
+    fn set(f: fn(&mut Dock, i64)) -> Set {
+        Rc::new(move |a: &App, v: i64| f(&mut a.model.borrow_mut().dock, v))
+    }
+    let (s, b) = section("Charging dock");
     pg.append(&s);
-    let sticks = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-    let (i1, i2) = (app.input.clone(), app.input.clone());
-    let ls = stick_view(move || {
-        let s = i1.get();
-        (s.lx, s.ly)
-    });
-    let rs = stick_view(move || {
-        let s = i2.get();
-        (s.rx, s.ry)
-    });
-    sticks.append(&ls);
-    sticks.append(&rs);
-    *app.live_views.borrow_mut() = vec![ls, rs];
-    b.append(&sticks);
-    let bars: Vec<gtk::LevelBar> = (0..2)
-        .map(|_| {
-            let bar = gtk::LevelBar::for_interval(0.0, 1023.0);
-            bar.set_mode(gtk::LevelBarMode::Continuous);
-            for o in [gtk::LEVEL_BAR_OFFSET_LOW, gtk::LEVEL_BAR_OFFSET_HIGH, gtk::LEVEL_BAR_OFFSET_FULL] {
-                bar.remove_offset_value(Some(o));
+    b.append(&row(
+        "Turn off on the dock",
+        Some(w(&toggle(app, get(|d| d.auto_on_off as i64), set(|d, v| d.auto_on_off = v != 0)))),
+        Some("And on again when it is taken off"),
+    ));
+    b.append(&row("Light", Some(w(&toggle(app, get(|d| d.led as i64), set(|d, v| d.led = v != 0)))), None));
+    let steps: Vec<String> = DOCK_BRIGHTNESS_STEPS.iter().map(|s| format!("{s} %")).collect();
+    let brightness = segmented(
+        app,
+        &steps,
+        get(|d| DOCK_BRIGHTNESS_STEPS.iter().position(|s| *s == d.brightness).map_or(-1, |i| i as i64)),
+        set(|d, v| d.brightness = DOCK_BRIGHTNESS_STEPS[v.clamp(0, 4) as usize]),
+    );
+    b.append(&row("Light brightness", Some(w(&brightness)), None));
+
+    let (p, pb) = section("Standby");
+    pg.append(&p);
+    pb.append(&row(
+        "Turn off without input after",
+        Some(w(&scale(app, 1, 60, get(|d| d.sleep_minutes as i64), set(|d, v| d.sleep_minutes = v as u8)))),
+        Some("Minutes, on the wireless dongle"),
+    ));
+    app.binder.set_sensitive(&pg, Rc::new(|a: &App| a.model.borrow().dock_on_device.is_some()));
+    pg.upcast()
+}
+
+// ---- controller ---------------------------------------------------------------------------------
+
+fn page_controller(app: &Rc<App>) -> gtk::Widget {
+    let pg = page();
+    let action = |label: &str, action: fn(&Rc<App>)| {
+        let b = gtk::Button::with_label(label);
+        let weak = Rc::downgrade(app);
+        b.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                action(&app);
             }
-            bar.set_hexpand(true);
-            bar
-        })
-        .collect();
-    b.append(&row("Left trigger", Some(w(&bars[0])), None));
-    b.append(&row("Right trigger", Some(w(&bars[1])), None));
-    let _ = app.pw.lt_bar.set(bars[0].clone());
-    let _ = app.pw.rt_bar.set(bars[1].clone());
+        });
+        b
+    };
+    let needs_writes = |b: &gtk::Button| app.binder.set_sensitive(b, Rc::new(|a: &App| a.can_write().is_ok()));
 
-    let (bs, bb) = section("BUTTONS", Some("buttons"));
-    pg.append(&bs);
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_max_children_per_line(16);
-    for (i, name) in INPUT_BUTTON_NAMES.iter().enumerate() {
-        if *name == "?" {
-            continue;
-        }
-        let l = gtk::Label::new(Some(name));
-        l.add_css_class("bw-lamp");
-        flow.append(&l);
-        app.pw.button_lamps.borrow_mut().push((i, l));
+    let (c, cb) = section("Calibration");
+    pg.append(&c);
+    let entries: [(&str, &str, fn(&Rc<App>)); 3] = [
+        ("Sticks", "When a stick drifts or does not reach its edge", |a| CalibrationDialog::open(a, CALIBRATE_STICKS)),
+        ("Triggers", "When a trigger does not reach 0 or 100 %", |a| CalibrationDialog::open(a, CALIBRATE_TRIGGERS)),
+        ("Motion sensor", "When the gyro drifts while the controller lies still", |a| {
+            CalibrationDialog::open(a, CALIBRATE_MOTION)
+        }),
+    ];
+    for (label, hint, run) in entries {
+        let b = action("Calibrate…", run);
+        needs_writes(&b);
+        cb.append(&row(label, Some(w(&b)), Some(hint)));
     }
-    // Back paddles, M, Share and Xbox come from the app-mode stream (bit 16 + index in EXTRA_BUTTON_NAMES).
-    for (i, name) in EXTRA_BUTTON_NAMES.iter().enumerate() {
-        let l = gtk::Label::new(Some(name));
-        l.add_css_class("bw-lamp");
-        flow.append(&l);
-        app.pw.button_lamps.borrow_mut().push((16 + i, l));
-    }
-    bb.append(&flow);
 
-    let (cal, cb) = section("CALIBRATION", Some("test"));
-    pg.append(&cal);
-    cb.append(&note(
-        "Calibration replaces what the controller has stored and cannot be undone, so it is only in the command \
-         line: bulwark-cli --allow-writes calibrate triggers|sticks|motion. The stick centre fine-tune is not \
-         available yet.",
+    let (k, kb) = section("Backup");
+    pg.append(&k);
+    let save = action("Back up now", |a| a.backup_now());
+    app.binder.set_sensitive(&save, Rc::new(|a: &App| a.connected()));
+    kb.append(&row(
+        "Save everything the controller stores",
+        Some(w(&save)),
+        Some("Also happens by itself before the first change after connecting"),
+    ));
+    let restore = action("Restore…", |a| a.restore_backup());
+    needs_writes(&restore);
+    kb.append(&row("Bring back a saved state", Some(w(&restore)), None));
+
+    let (u, ub) = section("USB");
+    pg.append(&u);
+    let mode = gtk::Label::new(None);
+    ub.append(&row(
+        "Mode for games",
+        Some(w(&mode)),
+        Some("Hold View + X on the controller for 3 seconds to switch between standard and advanced"),
+    ));
+    let _ = app.pw.usb_mode_label.set(mode);
+
+    let (l, lb) = section("Appearance");
+    pg.append(&l);
+    let get: Get = Rc::new(|app: &App| {
+        let m = app.model.borrow();
+        ART_SCHEME_NAMES.iter().position(|n| *n == m.art_scheme).unwrap_or(0) as i64
+    });
+    let set: Set = Rc::new(|app: &App, v: i64| {
+        let i = (v.max(0) as usize).min(ART_SCHEME_NAMES.len() - 1);
+        app.model.borrow_mut().art_scheme = ART_SCHEME_NAMES[i].to_string();
+        app.save_settings();
+    });
+    lb.append(&row(
+        "Colours of the controller drawing",
+        Some(w(&dropdown(app, &labels(ART_SCHEME_NAMES), get, set, false))),
+        Some("Automatic: the edition that is connected"),
     ));
     pg.upcast()
 }
 
-pub fn update_test(app: &App) {
-    let (Some(lt), Some(rt), Some(hint)) = (app.pw.lt_bar.get(), app.pw.rt_bar.get(), app.pw.input_hint.get()) else {
-        return;
-    };
-    hint.set_text(if !app.connected() {
-        "Connect a controller to see its inputs."
-    } else if !app.input_seen.get() {
-        "Waiting for input reports… move a stick."
-    } else {
-        "Live values from the controller's standard input report (after its own mapping)."
-    });
-    for v in app.live_views.borrow().iter() {
-        v.queue_draw();
+// ---- test ---------------------------------------------------------------------------------------
+
+pub struct TestWidgets {
+    hint: gtk::Label,
+    drawings: Vec<gtk::DrawingArea>,
+    triggers: [gtk::LevelBar; 2],
+    /// (name, what is pressed, what the controller sends)
+    lamps: Vec<(&'static str, gtk::Label)>,
+    sent: gtk::Label,
+    motion: gtk::Box,
+    accel: gtk::Label,
+}
+
+/// Stick positions as -1..1 with up positive, for the stick or its raw reading.
+fn stick(live: &Live, right: bool, raw: bool) -> (f64, f64) {
+    let i = right as usize * 2;
+    if live.reports == 0 {
+        let s = &live.input;
+        let (x, y) = if right { (s.rx, s.ry) } else { (s.lx, s.ly) };
+        return (x as f64 / 32768.0, y as f64 / 32768.0);
     }
-    let s = app.input.get();
-    lt.set_value(s.left_trigger as f64);
-    rt.set_value(s.right_trigger as f64);
-    let e = app.extra.get();
-    let mut bits = s.buttons as u32;
-    for (i, on) in e.bits().iter().enumerate() {
-        let on = *on || (i == 5 && s.share) || (i == 6 && s.guide);
-        bits |= (on as u32) << (16 + i);
-    }
-    for (i, l) in app.pw.button_lamps.borrow().iter() {
-        if bits & (1 << i) != 0 {
-            l.add_css_class("bw-lamp-on");
+    let one = |i: usize| {
+        if raw {
+            (live.stream.raw_sticks[i] as f64 - 32768.0) / 32768.0
         } else {
-            l.remove_css_class("bw-lamp-on");
+            (live.stream.sticks[i] as f64 - 127.5) / 127.5
+        }
+    };
+    (one(i), one(i + 1))
+}
+
+fn page_test(app: &Rc<App>) -> gtk::Widget {
+    let pg = page();
+    let hint = note("");
+    pg.append(&hint);
+
+    let (s, b) = section("Sticks and triggers");
+    pg.append(&s);
+    let views = gtk::Box::new(Orientation::Horizontal, 36);
+    views.set_halign(Align::Center);
+    let mut drawings = Vec::new();
+    for right in [false, true] {
+        let live = app.live.clone();
+        let v = stick_view(move || {
+            let l = *live.lock().unwrap();
+            (stick(&l, right, true), stick(&l, right, false))
+        });
+        views.append(&v);
+        drawings.push(v);
+    }
+    let centred = gtk::CenterBox::new(); // full width, for the line below it
+    centred.set_center_widget(Some(&views));
+    b.append(&centred);
+    let triggers = [(); 2].map(|_| {
+        let bar = gtk::LevelBar::for_interval(0.0, 1.0);
+        for o in [gtk::LEVEL_BAR_OFFSET_LOW, gtk::LEVEL_BAR_OFFSET_HIGH, gtk::LEVEL_BAR_OFFSET_FULL] {
+            bar.remove_offset_value(Some(o));
+        }
+        bar.set_hexpand(true);
+        bar
+    });
+    b.append(&row("Left trigger", Some(w(&triggers[0])), None));
+    b.append(&row("Right trigger", Some(w(&triggers[1])), None));
+
+    let (bs, bb) = section("Buttons");
+    pg.append(&bs);
+    let flow = gtk::FlowBox::new();
+    flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.set_max_children_per_line(12);
+    let mut lamps = Vec::new();
+    for name in ["Up", "Down", "Left", "Right"].into_iter().chain(STREAM_BUTTONS.iter().map(|b| b.2)).chain(["L4", "R4", "L5", "R5", "M"]) {
+        let l = gtk::Label::new(Some(name));
+        l.add_css_class("bw-lamp");
+        flow.append(&l);
+        lamps.push((name, l));
+    }
+    bb.append(&flow);
+    let sent = gtk::Label::new(None);
+    bb.append(&row("The game gets", Some(w(&sent)), None));
+
+    let (motion, mb) = section("Motion sensor");
+    pg.append(&motion);
+    for (i, name) in ["Gyro X", "Gyro Y", "Gyro Z"].into_iter().enumerate() {
+        let live = app.live.clone();
+        let bar = centre_bar(move || live.lock().unwrap().stream.gyro[i] as f64 / GYRO_LSB_PER_DPS / 500.0);
+        mb.append(&row(name, Some(w(&bar)), None));
+        drawings.push(bar);
+    }
+    let accel = gtk::Label::new(None);
+    accel.add_css_class("numeric");
+    mb.append(&row("Acceleration", Some(w(&accel)), None));
+
+    let _ = app.pw.test.set(TestWidgets { hint, drawings, triggers, lamps, sent, motion, accel });
+    pg.upcast()
+}
+
+pub fn update_test(app: &App, live: &Live) {
+    let Some(t) = app.pw.test.get() else { return };
+    let streams = live.reports > 0;
+    t.hint.set_text(if streams {
+        "Ring: where the stick is. Dot: what the controller makes of it with the settings stored on it."
+    } else if live.input_seen {
+        "Values from the standard input report, with the settings stored on the controller."
+    } else {
+        "Waiting for the controller… move a stick."
+    });
+    t.motion.set_visible(streams);
+    t.drawings.iter().for_each(|d| d.queue_draw());
+    let s = &live.stream;
+    let (pressed, sent, triggers) = if streams {
+        (s.pressed(true), s.pressed(false).join(", "), s.raw_triggers.map(|v| v as f64 / 255.0))
+    } else {
+        let i = &live.input;
+        (i.pressed(), String::new(), [i.left_trigger, i.right_trigger].map(|v| v as f64 / 1023.0))
+    };
+    for (bar, v) in t.triggers.iter().zip(triggers) {
+        bar.set_value(v);
+    }
+    for (name, lamp) in &t.lamps {
+        // the stream reports a diagonal as one name, "Up+Right"
+        if pressed.iter().any(|p| p.split('+').any(|p| p == *name)) {
+            lamp.add_css_class("on");
+        } else {
+            lamp.remove_css_class("on");
         }
     }
+    t.sent.set_text(if sent.is_empty() { "–" } else { &sent });
+    let g = s.accel.map(|v| v as f64 / ACCEL_LSB_PER_G);
+    t.accel.set_text(&format!("X {:+.2} g   Y {:+.2} g   Z {:+.2} g", g[0], g[1], g[2]));
 }

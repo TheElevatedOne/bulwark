@@ -1,25 +1,31 @@
-//! GUI state: connection, profiles, the main window and its actions.
+//! GUI state: connection, profiles, background jobs, the main window and its actions.
 
 use crate::art::{art_colors_for, ArtColors};
-use crate::pages;
-use crate::widgets::Binder;
+use crate::dialogs::CalibrationDialog;
+use crate::pages::{self, Scope};
+use crate::widgets::{glyph, Binder};
+use bulwark_core::backup;
 use bulwark_core::codec::unwritable_changes;
 use bulwark_core::devices::{link_name, Product};
 use bulwark_core::gip::{self, Frame};
-use bulwark_core::jsonx::{as_int, json_eq, Json, JsonExt};
+use bulwark_core::jsonx::{as_int, json_eq, str_of, Json, JsonExt};
+use bulwark_core::light::Dock;
 use bulwark_core::profile::{
     default_profile, export_profile, import_profile, normalize_profile, slot_name, PROFILE_SLOTS, SHIFT_SLOT,
 };
-use bulwark_core::protocol::{parse_input_report, parse_stream_report, ExtraState, InputState};
-use bulwark_core::usb::{mark_session_ended, restore_app_mode, scan_usb, switch_to_app_mode};
+use bulwark_core::protocol::{cmd, parse_input_report, parse_stream_report, InputState, StreamState, UsbModeStatus};
+use bulwark_core::usb::{scan_usb, UsbCandidate, UsbMode};
 use bulwark_core::{open_simulated_controller, open_usb_controller, Controller, ControllerOptions};
-use gtk::glib::{self, ControlFlow, SourceId};
+use gtk::glib::{self, ControlFlow, Propagation, SourceId};
 use gtk::prelude::*;
+use gtk::{gio, Align, Orientation};
 use serde_json::json;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub type Get = Rc<dyn Fn(&App) -> i64>;
 pub type Set = Rc<dyn Fn(&App, i64)>;
@@ -29,12 +35,12 @@ pub type Pred = Rc<dyn Fn(&App) -> bool>;
 pub struct Options {
     /// use the simulator
     pub dry_run: bool,
-    /// force read-only even for the simulator
+    /// never change the controller
     pub read_only: bool,
-    /// real hardware: allow commands that change the controller
-    pub allow_writes: bool,
     pub unverified_layout: bool,
     pub self_test: bool,
+    /// the self-test uses the real controller
+    pub test_device: bool,
     /// write a PNG of the window and quit
     pub screenshot: Option<String>,
     /// page to show first
@@ -42,16 +48,19 @@ pub struct Options {
     pub sim_pid: u16,
 }
 
-/// The profiles and view state the widgets are bound to.
+/// The settings and view state the widgets are bound to.
 pub struct Model {
     /// Edited copies, index 1..5 (5 = Shift layer).
     pub profiles: Vec<Json>,
     /// Last read from / written to the device.
     pub on_device: Vec<Json>,
-    /// false = defaults shown, not read.
-    pub from_device: Vec<bool>,
     pub slot: usize,
     pub active_slot: Option<usize>,
+    pub dock: Dock,
+    pub dock_on_device: Option<Dock>,
+    pub usb_mode: Option<UsbModeStatus>,
+    /// e.g. "0255"; empty when unknown
+    pub firmware: String,
     /// Controller drawing: "Automatic" (from the connected edition) or a name from ART_SCHEME_NAMES.
     pub art_scheme: String,
     // sub-page selectors
@@ -66,9 +75,12 @@ impl Model {
         Model {
             profiles: vec![d.clone(); PROFILE_SLOTS + 1],
             on_device: vec![d; PROFILE_SLOTS + 1],
-            from_device: vec![false; PROFILE_SLOTS + 1],
             slot: 1,
             active_slot: None,
+            dock: Dock::default(),
+            dock_on_device: None,
+            usb_mode: None,
+            firmware: String::new(),
             art_scheme: "Automatic".into(),
             stick_side: "Left",
             trigger_side: "L2",
@@ -100,19 +112,113 @@ impl Model {
     pub fn dirty(&self, s: usize) -> bool {
         !json_eq(&self.profiles[s], &self.on_device[s])
     }
+
+    pub fn dock_dirty(&self) -> bool {
+        self.dock_on_device.is_some_and(|d| d != self.dock)
+    }
+
+    /// The name stored in the profile, or "Profile 1".
+    pub fn title(&self, s: usize) -> String {
+        let name = str_of(&self.profiles[s]["BasicInfo"]["ProfileName"]).trim().to_string();
+        if name.is_empty() || s == SHIFT_SLOT {
+            slot_name(s)
+        } else {
+            name
+        }
+    }
+}
+
+/// What the controller sent last. The frame handler fills it on whatever thread the controller is on.
+#[derive(Default, Clone, Copy)]
+pub struct Live {
+    pub input: InputState,
+    pub input_seen: bool,
+    pub stream: StreamState,
+    /// Number of stream reports so far; 0 = this controller does not send the stream.
+    pub reports: u64,
+    /// The active profile was changed on the controller.
+    pub profile_changed: bool,
+}
+
+fn follow(ctl: &mut Controller, live: Arc<Mutex<Live>>) {
+    ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
+        let mut l = live.lock().unwrap();
+        match f.id {
+            gip::VENDOR_REPLY if f.payload.first() == Some(&cmd::NOTIFY) => l.profile_changed = true,
+            gip::VENDOR_REPLY => {
+                if let Some(s) = parse_stream_report(&f.payload) {
+                    l.stream = s;
+                    l.reports += 1;
+                }
+            }
+            gip::INPUT => l.input_seen |= parse_input_report(&f.payload, &mut l.input),
+            gip::GUIDE_KEY => l.input.guide = f.payload.first().is_some_and(|v| *v != 0),
+            _ => {}
+        }
+    })));
+}
+
+/// Everything the window shows, read in one go after connecting.
+struct Snapshot {
+    firmware: String,
+    active: Option<usize>,
+    usb_mode: Option<UsbModeStatus>,
+    /// index 1..5
+    profiles: Vec<Json>,
+    dock: Option<Dock>,
+}
+
+fn read_snapshot(ctl: &mut Controller) -> bulwark_core::Result<Snapshot> {
+    let product = ctl.info().product;
+    let firmware = ctl.read_version()?;
+    let active = ctl.read_profile_index()?.filter(|i| (1..=PROFILE_SLOTS).contains(i));
+    let usb_mode = ctl.read_usb_mode()?;
+    let mut profiles = vec![Json::Null];
+    for s in 1..=PROFILE_SLOTS {
+        let mut p = ctl.read_profile(s, None)?;
+        normalize_profile(&mut p, product);
+        profiles.push(p);
+    }
+    Ok(Snapshot { firmware, active, usb_mode, profiles, dock: ctl.read_dock().ok() })
+}
+
+/// Progress of the running job, written by its thread.
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl Progress {
+    fn set(&self, done: usize, total: usize) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+}
+
+struct Job {
+    title: String,
+    progress: Arc<Progress>,
+    /// updates the progress bar
+    timer: SourceId,
 }
 
 pub struct Widgets {
     pub device_label: gtk::Label,
-    pub mode_badge: gtk::Label,
     pub connect_button: gtk::Button,
+    pub battery: gtk::Box,
+    pub battery_icon: gtk::Image,
+    pub battery_label: gtk::Label,
     pub status_label: gtk::Label,
+    pub progress: gtk::ProgressBar,
+    pub actions: gtk::Box,
     pub apply_button: gtk::Button,
     pub revert_button: gtk::Button,
     pub activate_button: gtk::Button,
-    pub banner: gtk::Label,
+    pub profile_bar: gtk::Box,
     /// index 1..5
     pub slot_buttons: Vec<gtk::ToggleButton>,
+    pub stack: gtk::Stack,
 }
 
 /// Widgets of single pages that the app updates directly.
@@ -120,10 +226,8 @@ pub struct Widgets {
 pub struct PageWidgets {
     pub info_grid: OnceCell<gtk::Grid>,
     pub name_entry: OnceCell<gtk::Entry>,
-    pub button_lamps: RefCell<Vec<(usize, gtk::Label)>>,
-    pub lt_bar: OnceCell<gtk::LevelBar>,
-    pub rt_bar: OnceCell<gtk::LevelBar>,
-    pub input_hint: OnceCell<gtk::Label>,
+    pub usb_mode_label: OnceCell<gtk::Label>,
+    pub test: OnceCell<pages::TestWidgets>,
 }
 
 pub struct App {
@@ -131,23 +235,24 @@ pub struct App {
     pub gtk_app: gtk::Application,
     pub window: OnceCell<gtk::ApplicationWindow>,
     pub model: RefCell<Model>,
+    /// `None` while disconnected and while a job has it.
     pub ctl: RefCell<Option<Controller>>,
-    pub input: Rc<Cell<InputState>>,
-    pub extra: Rc<Cell<ExtraState>>,
-    pub input_seen: Rc<Cell<bool>>,
-    /// e.g. "0251"; empty when unknown
-    pub firmware: RefCell<String>,
+    pub live: Arc<Mutex<Live>>,
+    job: RefCell<Option<Job>>,
+    pub scope: Cell<Scope>,
+    /// The user disconnected, or connecting failed: do not connect again until the controller was unplugged.
+    keep_off: Cell<bool>,
+    quitting: Cell<bool>,
+    /// A backup was made since the controller was connected.
+    backed_up: Cell<bool>,
     pub pump_source: RefCell<Option<SourceId>>,
-    pub scan_source: RefCell<Option<SourceId>>,
-    /// pending reconnect after the app-mode knock
-    pub app_mode_source: RefCell<Option<SourceId>>,
-    /// failsafe: knocks the controller back into app mode after a session
-    pub restore_thread: RefCell<Option<JoinHandle<Result<(), String>>>>,
+    scan_source: RefCell<Option<SourceId>>,
     /// refreshed by the 2 s scan timer while disconnected
-    pub scan_text: RefCell<String>,
+    scan_text: RefCell<String>,
+    last_index_query: Cell<Option<Instant>>,
+    pub calibration: RefCell<Option<Rc<CalibrationDialog>>>,
     pub binder: Binder,
     pub curve_editors: RefCell<Vec<gtk::DrawingArea>>,
-    pub live_views: RefCell<Vec<gtk::DrawingArea>>,
     pub w: OnceCell<Widgets>,
     pub pw: PageWidgets,
 }
@@ -160,18 +265,19 @@ impl App {
             window: OnceCell::new(),
             model: RefCell::new(Model::new()),
             ctl: RefCell::new(None),
-            input: Rc::new(Cell::new(InputState::default())),
-            extra: Rc::new(Cell::new(ExtraState::default())),
-            input_seen: Rc::new(Cell::new(false)),
-            firmware: RefCell::new(String::new()),
+            live: Arc::default(),
+            job: RefCell::new(None),
+            scope: Cell::new(Scope::Profile),
+            keep_off: Cell::new(false),
+            quitting: Cell::new(false),
+            backed_up: Cell::new(false),
             pump_source: RefCell::new(None),
             scan_source: RefCell::new(None),
-            app_mode_source: RefCell::new(None),
-            restore_thread: RefCell::new(None),
             scan_text: RefCell::new("No controller".into()),
+            last_index_query: Cell::new(None),
+            calibration: RefCell::new(None),
             binder: Binder::default(),
             curve_editors: RefCell::new(Vec::new()),
-            live_views: RefCell::new(Vec::new()),
             w: OnceCell::new(),
             pw: PageWidgets::default(),
         })
@@ -181,6 +287,14 @@ impl App {
         self.ctl.borrow().is_some()
     }
 
+    pub fn busy(&self) -> bool {
+        self.job.borrow().is_some()
+    }
+
+    pub fn live(&self) -> Live {
+        *self.live.lock().unwrap()
+    }
+
     pub fn product(&self) -> Product {
         match self.ctl.borrow().as_ref().map(|c| c.info().product) {
             Some(p) if p != Product::Unknown => p,
@@ -188,18 +302,16 @@ impl App {
         }
     }
 
-    pub fn can_write_profiles(&self) -> Result<(), String> {
+    /// Ok if settings can be written right now, else why not.
+    pub fn can_write(&self) -> Result<(), String> {
         match self.ctl.borrow().as_ref() {
-            None => Err("not connected".into()),
+            _ if self.busy() => Err("Another task is running".into()),
+            None => Err("No controller is connected".into()),
             Some(c) => c.profile_writes_allowed(),
         }
     }
 
-    pub fn can_send_commands(&self) -> bool {
-        self.ctl.borrow().as_ref().is_some_and(|c| !c.info().read_only)
-    }
-
-    /// Edits in the current slot that the codec cannot write yet (JSON paths).
+    /// Edits in the current slot that the codec cannot write (JSON paths).
     pub fn unwritable_edits(&self) -> Vec<String> {
         let m = self.model.borrow();
         unwritable_changes(&m.on_device[m.slot], &m.profiles[m.slot])
@@ -212,10 +324,11 @@ impl App {
     pub fn status(&self, text: &str, error: bool) {
         let Some(w) = self.w.get() else { return };
         w.status_label.set_text(text);
+        w.status_label.set_tooltip_text(Some(text));
         if error {
-            w.status_label.add_css_class("bw-error");
+            w.status_label.add_css_class("error");
         } else {
-            w.status_label.remove_css_class("bw-error");
+            w.status_label.remove_css_class("error");
         }
     }
 
@@ -232,7 +345,7 @@ impl App {
 
     // ---- settings -------------------------------------------------------------------------------
 
-    fn settings_path() -> std::path::PathBuf {
+    fn settings_path() -> PathBuf {
         glib::user_config_dir().join("bulwark").join("settings.ini")
     }
 
@@ -254,109 +367,162 @@ impl App {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(e) = kf.save_to_file(&path) {
-            self.status(&format!("could not save settings: {e}"), true);
+            self.status(&format!("Could not save the settings: {e}"), true);
+        }
+    }
+
+    // ---- jobs -----------------------------------------------------------------------------------
+
+    /// Runs `work` on another thread, with the controller moved into it, because a write can need several sessions
+    /// of ~10 s each. `done` runs on the main thread afterwards. One job at a time; a second one is ignored.
+    fn run_job<T: Send + 'static>(
+        self: &Rc<Self>,
+        title: &str,
+        work: impl FnOnce(Option<Controller>, &Progress) -> (Option<Controller>, T) + Send + 'static,
+        done: impl FnOnce(&Rc<App>, T) + 'static,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local(Duration::from_millis(100), move || match weak.upgrade() {
+            Some(app) => {
+                app.show_progress();
+                ControlFlow::Continue
+            }
+            None => ControlFlow::Break,
+        });
+        *self.job.borrow_mut() = Some(Job { title: title.into(), progress: progress.clone(), timer });
+        let ctl = self.ctl.borrow_mut().take();
+        self.show_progress();
+        self.update_chrome();
+        let hold = self.gtk_app.hold(); // a closed window must not end the program halfway
+        let handle = gio::spawn_blocking(move || work(ctl, &progress));
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let result = handle.await;
+            if let Some(job) = app.job.borrow_mut().take() {
+                job.timer.remove();
+            }
+            match result {
+                Ok((ctl, value)) => {
+                    *app.ctl.borrow_mut() = ctl;
+                    done(&app, value);
+                }
+                Err(_) => app.status("Internal error, see the terminal output", true),
+            }
+            app.refresh_all();
+            if app.quitting.get() {
+                app.quit();
+            }
+            drop(hold);
+        });
+    }
+
+    fn show_progress(&self) {
+        let (Some(w), Some(job)) = (self.w.get(), self.job.borrow().as_ref().map(|j| (j.title.clone(), j.progress.clone())))
+        else {
+            return;
+        };
+        let (done, total) = (job.1.done.load(Ordering::Relaxed), job.1.total.load(Ordering::Relaxed));
+        if total > 1 {
+            w.progress.set_fraction(done as f64 / total as f64);
+            self.status(&format!("{} – step {} of {total}. Do not unplug the controller.", job.0, (done + 1).min(total)), false);
+        } else {
+            w.progress.pulse();
+            self.status(&format!("{}…", job.0), false);
         }
     }
 
     // ---- connection -----------------------------------------------------------------------------
 
-    pub fn rescan(&self) {
-        let mut text = "No controller".to_string();
-        for c in scan_usb().unwrap_or_default() {
-            if c.mode.can_knock() {
-                text = format!("G7 Pro in XInput mode at {} — Connect switches it to app mode", c.path);
-            } else if c.interface.is_some() {
-                let name = c.model.map(|m| format!("{} {}", m.name, m.edition)).unwrap_or("GameSir device".into());
-                text = format!("{name} found at {} ({})", c.path, c.kernel_driver_note);
-                break;
-            }
+    /// Looks for controllers and updates the text for the header. Returns the one that `connect()` would take.
+    fn rescan(&self) -> Option<UsbCandidate> {
+        let list = scan_usb().unwrap_or_default();
+        let found = list.into_iter().filter(|c| c.interface.is_some() || c.mode.can_knock());
+        let found = found.min_by_key(|c| c.interface.is_none());
+        *self.scan_text.borrow_mut() = match &found {
+            None => "No controller".into(),
+            Some(c) => c.model.map_or("GameSir controller".into(), |m| format!("{} {}", m.name, m.edition)),
+        };
+        found
+    }
+
+    /// Watches the USB bus while disconnected. A controller on the cable is connected right away; over the dongle
+    /// that would interrupt a running game, so it waits for the button.
+    pub fn start_scan(self: &Rc<Self>) {
+        if self.opt.dry_run || self.scan_source.borrow().is_some() {
+            return;
         }
-        *self.scan_text.borrow_mut() = text;
+        let weak = Rc::downgrade(self);
+        let tick = move || {
+            let Some(app) = weak.upgrade() else { return ControlFlow::Break };
+            if app.connected() {
+                *app.scan_source.borrow_mut() = None;
+                return ControlFlow::Break;
+            }
+            if app.busy() || app.quitting.get() {
+                return ControlFlow::Continue;
+            }
+            match app.rescan() {
+                None => app.keep_off.set(false),
+                Some(c) if !app.keep_off.get() && !c.via_dongle() && c.mode != UsbMode::Other => app.connect(),
+                Some(_) => {}
+            }
+            app.update_chrome();
+            ControlFlow::Continue
+        };
+        let id = glib::timeout_add_seconds_local(2, tick.clone());
+        *self.scan_source.borrow_mut() = Some(id);
+        let _ = tick();
     }
 
     pub fn connect(self: &Rc<Self>) {
-        if self.connected() {
+        if self.connected() || self.busy() {
             return;
         }
-        let res = if self.opt.dry_run {
-            Ok(open_simulated_controller(self.opt.read_only, self.opt.sim_pid, true))
-        } else {
-            let o = ControllerOptions { allow_unverified_profile_writes: self.opt.unverified_layout, ..Default::default() };
-            open_usb_controller(self.opt.allow_writes && !self.opt.read_only, None, o)
-        };
-        let mut ctl = match res {
-            Ok(c) => c,
-            Err(err) => {
-                if !self.opt.dry_run {
-                    // Like Nexus: a controller in XInput mode is knocked into GIP app mode, then we connect again.
-                    if let Some(c) = scan_usb().unwrap_or_default().into_iter().find(|c| c.mode.can_knock()) {
-                        match switch_to_app_mode(&c) {
-                            Err(kerr) => self.status(&format!("could not switch to app mode: {kerr}"), true),
-                            Ok(()) => {
-                                self.status("switching the controller to app mode…", false);
-                                if self.app_mode_source.borrow().is_none() {
-                                    let weak = Rc::downgrade(self);
-                                    let id = glib::timeout_add_local_once(Duration::from_millis(2500), move || {
-                                        if let Some(app) = weak.upgrade() {
-                                            *app.app_mode_source.borrow_mut() = None;
-                                            app.connect();
-                                        }
-                                    });
-                                    *self.app_mode_source.borrow_mut() = Some(id);
-                                }
-                            }
-                        }
-                        self.update_chrome();
-                        return;
-                    }
+        *self.live.lock().unwrap() = Live::default();
+        let (opt, live) = (self.opt.clone(), self.live.clone());
+        let open = move || -> Result<(Controller, Snapshot), String> {
+            let mut ctl = if opt.dry_run {
+                open_simulated_controller(opt.read_only, opt.sim_pid, true)
+            } else {
+                let o =
+                    ControllerOptions { allow_unverified_profile_writes: opt.unverified_layout, ..Default::default() };
+                open_usb_controller(!opt.read_only, None, o)?
+            };
+            follow(&mut ctl, live);
+            match read_snapshot(&mut ctl) {
+                Ok(s) => Ok((ctl, s)),
+                Err(e) => {
+                    let _ = ctl.close();
+                    Err(e.to_string())
                 }
-                self.status(&format!("could not connect: {err}"), true);
-                self.update_chrome();
-                return;
             }
         };
-        let (input, seen, extra) = (self.input.clone(), self.input_seen.clone(), self.extra.clone());
-        ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
-            if f.id == gip::VENDOR_REPLY {
-                if let Some(e) = parse_stream_report(&f.payload) {
-                    extra.set(e);
-                }
-                return;
-            }
-            let mut s = input.get();
-            if f.id == gip::INPUT && parse_input_report(&f.payload, &mut s) {
-                input.set(s);
-                seen.set(true);
-            } else if f.id == gip::GUIDE_KEY && !f.payload.is_empty() {
-                s.guide = f.payload[0] != 0;
-                input.set(s);
-            }
-        })));
-        let transport = ctl.info().transport.clone();
-        let queries = ctl.read_profile_index().and_then(|i| Ok((i, ctl.read_version()?)));
-        *self.ctl.borrow_mut() = Some(ctl);
-        self.status(&format!("connected: {transport}"), false);
-        let active = match queries {
-            Ok((idx, fw)) => {
-                *self.firmware.borrow_mut() = fw;
-                idx.filter(|i| (1..=PROFILE_SLOTS).contains(i))
-            }
+        let work = move |_: Option<Controller>, _: &Progress| match open() {
+            Ok((ctl, s)) => (Some(ctl), Ok(s)),
+            Err(e) => (None, Err(e)),
+        };
+        self.run_job("Connecting", work, |app, r| match r {
+            Ok(s) => app.connected_with(s),
             Err(e) => {
-                self.status(&format!("connected, but queries failed: {e}"), true);
-                None
+                app.keep_off.set(true);
+                app.status(&format!("Could not connect: {e}"), true);
+                app.start_scan();
             }
-        };
-        let product = self.product();
+        });
+    }
+
+    fn connected_with(self: &Rc<Self>, s: Snapshot) {
+        self.backed_up.set(false);
         {
             let mut m = self.model.borrow_mut();
-            m.active_slot = active;
-            for s in 1..=PROFILE_SLOTS {
-                m.profiles[s] = default_profile(product);
-                m.on_device[s] = m.profiles[s].clone();
-                m.from_device[s] = false;
-            }
+            m.slot = s.active.unwrap_or(1);
         }
-        self.load_slot(active.unwrap_or(1));
+        self.take_snapshot(s);
+        self.status("Connected. Games cannot see the controller until you disconnect or close Bulwark.", false);
         if self.pump_source.borrow().is_none() {
             let weak = Rc::downgrade(self);
             let id = glib::timeout_add_local(Duration::from_millis(16), move || {
@@ -365,279 +531,384 @@ impl App {
             });
             *self.pump_source.borrow_mut() = Some(id);
         }
-        if let Some(id) = self.scan_source.borrow_mut().take() {
-            id.remove();
-        }
-        self.refresh_all();
+    }
+
+    fn take_snapshot(&self, s: Snapshot) {
+        let mut m = self.model.borrow_mut();
+        m.firmware = s.firmware;
+        m.active_slot = s.active;
+        m.usb_mode = s.usb_mode;
+        m.on_device = s.profiles.clone();
+        m.profiles = s.profiles;
+        m.dock = s.dock.unwrap_or_default();
+        m.dock_on_device = s.dock;
     }
 
     fn pump_tick(self: &Rc<Self>) -> ControlFlow {
+        if self.busy() {
+            return ControlFlow::Continue; // the job keeps the session alive
+        }
         let res = self.ctl.borrow_mut().as_mut().map(|c| c.pump(2));
-        match res {
+        let res = match res {
             None => {
                 *self.pump_source.borrow_mut() = None;
-                ControlFlow::Break
+                return ControlFlow::Break;
             }
-            Some(Err(e)) => {
-                *self.pump_source.borrow_mut() = None;
-                self.disconnect(Some(&format!("connection lost: {e}")));
-                ControlFlow::Break
-            }
-            Some(Ok(())) => {
-                pages::update_test(self);
-                ControlFlow::Continue
+            Some(r) => r.and_then(|_| self.follow_profile_switch()),
+        };
+        if let Err(e) = res {
+            *self.pump_source.borrow_mut() = None;
+            self.disconnect(Some(format!("Connection lost: {e}")));
+            return ControlFlow::Break;
+        }
+        let live = self.live();
+        if let Some(w) = self.w.get() {
+            self.update_battery(w, &live);
+            if w.stack.visible_child_name().as_deref() == Some("test") {
+                pages::update_test(self, &live);
             }
         }
+        let calibration = self.calibration.borrow().clone();
+        if let Some(c) = calibration {
+            c.tick(self, &live);
+        }
+        ControlFlow::Continue
     }
 
-    /// Releases the controller. If a config session ran, the controller leaves app mode ~2 s later; this then
-    /// knocks it back (on a worker thread when `background`, reporting in the status bar; else blocking).
-    pub fn end_session(self: &Rc<Self>, background: bool) {
-        let Some(ctl) = self.ctl.borrow_mut().take() else { return };
-        let need = ctl.app_session_started() && !ctl.info().simulated;
-        let path = ctl.info().identity.bus_path.clone();
-        drop(ctl); // releases the interface and re-attaches the kernel driver
-        if !need {
-            return;
+    /// The controller announces a switch made with its own buttons without saying to which profile. While M is
+    /// held (Shift layer) it does so 16 times a second.
+    fn follow_profile_switch(&self) -> bulwark_core::Result<()> {
+        let due = self.last_index_query.get().map_or(true, |t| t.elapsed() > Duration::from_millis(250));
+        if !due || !std::mem::take(&mut self.live.lock().unwrap().profile_changed) {
+            return Ok(());
         }
-        if let Some(h) = self.restore_thread.borrow_mut().take() {
-            let _ = h.join();
-        }
-        if !background {
-            let _ = restore_app_mode(&path, 12000);
-            mark_session_ended();
-            return;
-        }
-        self.status("restoring app mode on the controller…", false);
-        let handle = std::thread::spawn(move || {
-            let r = restore_app_mode(&path, 12000);
-            mark_session_ended();
-            r
-        });
-        *self.restore_thread.borrow_mut() = Some(handle);
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(200), move || {
-            let Some(app) = weak.upgrade() else { return ControlFlow::Break };
-            if !app.restore_thread.borrow().as_ref().is_some_and(|h| h.is_finished()) {
-                return if app.restore_thread.borrow().is_some() { ControlFlow::Continue } else { ControlFlow::Break };
-            }
-            let h = app.restore_thread.borrow_mut().take();
-            match h.map(|h| h.join()) {
-                Some(Ok(Ok(()))) => app.status("controller back in app mode; the kernel driver has it", false),
-                Some(Ok(Err(e))) => app.status(&format!("could not restore app mode: {e}"), true),
-                _ => {}
-            }
-            ControlFlow::Break
-        });
+        self.last_index_query.set(Some(Instant::now()));
+        let index = match self.ctl.borrow_mut().as_mut() {
+            Some(c) => c.read_profile_index()?,
+            None => return Ok(()),
+        };
+        self.model.borrow_mut().active_slot = index;
+        self.update_chrome();
+        Ok(())
     }
 
-    /// Waits for a background restore that is still running (at exit).
-    pub fn join_restore(&self) {
-        if let Some(h) = self.restore_thread.borrow_mut().take() {
-            let _ = h.join();
-        }
-    }
-
-    pub fn disconnect(self: &Rc<Self>, reason: Option<&str>) {
+    /// Ends the session. The controller goes back to the USB mode it was found in, which takes several seconds.
+    pub fn disconnect(self: &Rc<Self>, reason: Option<String>) {
         if let Some(id) = self.pump_source.borrow_mut().take() {
             id.remove();
         }
-        self.end_session(true); // releases the interface, re-attaches xone/xpad, restores app mode
-        self.input_seen.set(false);
-        self.firmware.borrow_mut().clear();
-        self.model.borrow_mut().active_slot = None;
-        match reason {
-            Some(r) => self.status(r, true),
-            None => {
-                if self.restore_thread.borrow().is_none() {
-                    self.status("disconnected; the kernel driver has the controller again", false);
-                }
-            }
+        if let Some(c) = self.calibration.borrow_mut().take() {
+            c.close();
         }
-        if !self.opt.dry_run {
-            self.rescan();
-            if self.scan_source.borrow().is_none() {
-                let weak = Rc::downgrade(self);
-                let id = glib::timeout_add_seconds_local(2, move || {
-                    let Some(app) = weak.upgrade() else { return ControlFlow::Break };
-                    if app.connected() {
-                        *app.scan_source.borrow_mut() = None;
-                        return ControlFlow::Break;
-                    }
-                    app.rescan();
-                    app.update_chrome();
-                    ControlFlow::Continue
-                });
-                *self.scan_source.borrow_mut() = Some(id);
-            }
+        if !self.connected() {
+            return self.start_scan();
         }
-        self.refresh_all();
+        self.keep_off.set(reason.is_none());
+        let work = |ctl: Option<Controller>, _: &Progress| (None, ctl.map_or(Ok(()), |c| c.close()));
+        self.run_job("Giving the controller back", work, move |app, r| {
+            {
+                let mut m = app.model.borrow_mut();
+                m.active_slot = None;
+                m.usb_mode = None;
+                m.dock_on_device = None;
+                m.firmware.clear();
+            }
+            match (reason, r) {
+                (Some(why), _) => app.status(&why, true),
+                (None, Ok(())) => app.status("Disconnected. Games can use the controller again.", false),
+                (None, Err(e)) => app.status(&format!("Disconnected, but: {e}"), true),
+            }
+            app.start_scan();
+        });
+    }
+
+    /// Ends the program once the running job is done and the controller has been given back.
+    pub fn quit(self: &Rc<Self>) {
+        self.quitting.set(true);
+        if let Some(w) = self.window.get() {
+            w.set_visible(false);
+        }
+        if self.busy() {
+            return; // run_job() calls again
+        }
+        if self.connected() {
+            return self.disconnect(None);
+        }
+        self.gtk_app.quit();
+    }
+
+    /// Started again while the last session was still ending.
+    pub fn reopen(self: &Rc<Self>) {
+        self.quitting.set(false);
+        self.keep_off.set(false);
+        if let Some(w) = self.window.get() {
+            w.present();
+        }
+        self.start_scan();
     }
 
     // ---- profiles -------------------------------------------------------------------------------
 
-    pub fn load_slot(&self, s: usize) {
-        {
-            let mut m = self.model.borrow_mut();
-            m.slot = s;
-            if m.from_device[s] {
-                return;
-            }
-        }
-        let product = self.product();
-        let res = match self.ctl.borrow_mut().as_mut() {
-            None => return,
-            Some(c) => c.read_profile(s, None),
-        };
-        match res {
-            Ok(mut p) => {
-                normalize_profile(&mut p, product);
-                let mut m = self.model.borrow_mut();
-                m.profiles[s] = p.clone();
-                m.on_device[s] = p;
-                m.from_device[s] = true;
-                drop(m);
-                self.status(&format!("read {} from the controller", slot_name(s)), false);
-            }
-            Err(e) => self.status(&format!("reading {} failed: {e}", slot_name(s)), true),
-        }
-    }
-
     pub fn select_slot(&self, s: usize) {
-        {
-            let m = self.model.borrow();
-            if s == m.slot && m.from_device[s] {
-                return;
-            }
+        if std::mem::replace(&mut self.model.borrow_mut().slot, s) != s {
+            self.refresh_all();
         }
-        self.load_slot(s);
-        self.refresh_all();
     }
 
-    pub fn apply(&self) {
-        if let Err(why) = self.can_write_profiles() {
-            self.status(&format!("not written: {why}"), true);
-            return;
+    /// Writes what was changed on the visible page: the profile, or the dock settings.
+    pub fn apply(self: &Rc<Self>) {
+        if let Err(why) = self.can_write() {
+            return self.status(&format!("Not written: {why}"), true);
         }
+        match self.scope.get() {
+            Scope::Profile => self.apply_profile(),
+            Scope::Dock => self.apply_dock(),
+            Scope::None => {}
+        }
+    }
+
+    /// Before the first change after connecting: a copy of everything the controller stores.
+    fn backup_first(&self) -> impl FnOnce(&mut Controller) -> Result<(), String> + Send + 'static {
+        let needed = !self.opt.dry_run && !self.backed_up.replace(true);
+        move |ctl| if needed { backup::save_automatic(ctl).map(|_| ()) } else { Ok(()) }
+    }
+
+    fn apply_profile(self: &Rc<Self>) {
         let product = self.product();
-        let (slot, profile, notes) = {
+        let (slot, title, profile) = {
             let mut m = self.model.borrow_mut();
-            let notes = normalize_profile(m.profile(), product);
-            (m.slot, m.profile().clone(), notes)
+            normalize_profile(m.profile(), product);
+            (m.slot, m.title(m.slot), m.profile().clone())
         };
-        let res = match self.ctl.borrow_mut().as_mut() {
-            Some(c) => c.write_profile(slot, &profile, None),
-            None => return,
+        let backup = self.backup_first();
+        let work = move |ctl: Option<Controller>, p: &Progress| {
+            let Some(mut ctl) = ctl else { return (None, (Err("not connected".to_string()), None)) };
+            let r = backup(&mut ctl).and_then(|_| {
+                let mut step = |d, t| p.set(d, t);
+                ctl.write_profile(slot, &profile, Some(&mut step)).map_err(|e| e.to_string())
+            });
+            let now = ctl.read_profile(slot, None).ok().map(|mut now| {
+                normalize_profile(&mut now, product);
+                now
+            });
+            (Some(ctl), (r, now))
         };
-        match res {
-            Ok(()) => {
-                {
-                    let mut m = self.model.borrow_mut();
-                    m.on_device[slot] = profile;
-                    m.from_device[slot] = true;
-                }
-                let adj = if notes.is_empty() { "" } else { " (some values were adjusted)" };
-                self.status(&format!("wrote {}{adj}", slot_name(slot)), false);
+        self.run_job(&format!("Writing {title}"), work, move |app, (r, now)| {
+            if let Some(now) = now {
+                app.model.borrow_mut().on_device[slot] = now;
             }
-            Err(e) => self.status(&format!("write failed: {e}"), true),
-        }
-        self.refresh_all();
+            match r {
+                Ok(()) => app.status(&format!("{title} is stored on the controller"), false),
+                Err(e) => app.status(&format!("Writing {title} failed: {e}"), true),
+            }
+        });
+    }
+
+    fn apply_dock(self: &Rc<Self>) {
+        let dock = self.model.borrow().dock;
+        let backup = self.backup_first();
+        let work = move |ctl: Option<Controller>, _: &Progress| {
+            let Some(mut ctl) = ctl else { return (None, (Err("not connected".to_string()), None)) };
+            let r = backup(&mut ctl).and_then(|_| ctl.write_dock(dock).map_err(|e| e.to_string()));
+            let now = ctl.read_dock().ok();
+            (Some(ctl), (r, now))
+        };
+        self.run_job("Writing the dock settings", work, |app, (r, now)| {
+            if now.is_some() {
+                app.model.borrow_mut().dock_on_device = now;
+            }
+            match r {
+                Ok(()) => app.status("The dock settings are stored on the controller", false),
+                Err(e) => app.status(&format!("Writing the dock settings failed: {e}"), true),
+            }
+        });
     }
 
     pub fn revert(&self) {
-        let slot = {
+        {
             let mut m = self.model.borrow_mut();
             let s = m.slot;
-            m.profiles[s] = m.on_device[s].clone();
-            s
-        };
-        self.status(&format!("changes to {} discarded", slot_name(slot)), false);
+            match self.scope.get() {
+                Scope::Dock => m.dock = m.dock_on_device.unwrap_or_default(),
+                _ => m.profiles[s] = m.on_device[s].clone(),
+            }
+        }
+        self.status("Changes discarded", false);
         self.refresh_all();
     }
 
-    pub fn activate_slot(&self) {
-        let slot = self.model.borrow().slot;
-        let res = match self.ctl.borrow_mut().as_mut() {
-            None => return,
-            Some(c) => c.switch_profile(slot).and_then(|_| c.read_profile_index()),
+    pub fn activate_slot(self: &Rc<Self>) {
+        let (slot, title) = {
+            let m = self.model.borrow();
+            (m.slot, m.title(m.slot))
         };
-        match res {
-            Ok(idx) => {
-                self.model.borrow_mut().active_slot = idx;
-                self.status(&format!("{} is now active on the controller", slot_name(slot)), false);
+        let work = move |ctl: Option<Controller>, _: &Progress| {
+            let Some(mut ctl) = ctl else { return (None, Err("not connected".to_string())) };
+            let r = ctl.switch_profile(slot).and_then(|_| ctl.read_profile_index()).map_err(|e| e.to_string());
+            (Some(ctl), r)
+        };
+        self.run_job(&format!("Switching to {title}"), work, move |app, r| match r {
+            Ok(index) => {
+                app.model.borrow_mut().active_slot = index;
+                app.status(&format!("{title} is now active on the controller"), false);
             }
-            Err(e) => self.status(&format!("could not switch profile: {e}"), true),
-        }
-        self.update_chrome();
+            Err(e) => app.status(&format!("Could not switch to {title}: {e}"), true),
+        });
     }
 
     pub fn reset_slot(&self) {
         let product = self.product();
-        let slot = {
+        {
             let mut m = self.model.borrow_mut();
-            let name = m.profile()["BasicInfo"]["ProfileName"].as_str().unwrap_or("").to_string();
+            let name = m.profile()["BasicInfo"]["ProfileName"].clone();
             *m.profile() = default_profile(product);
-            *m.profile().at("BasicInfo").at("ProfileName") = json!(name);
-            m.slot
-        };
-        self.status(&format!("{} reset to defaults (not written yet)", slot_name(slot)), false);
+            *m.profile().at("BasicInfo").at("ProfileName") = json!(str_of(&name));
+        }
+        self.status("Defaults loaded; press Apply to store them on the controller", false);
         self.refresh_all();
     }
 
-    pub fn export_slot(&self) {
+    fn import_text(&self, text: &str) {
+        match import_profile(text) {
+            Err(e) => self.status(&format!("Import failed: {e}"), true),
+            Ok(mut p) => {
+                let notes = normalize_profile(&mut p, self.product());
+                *self.model.borrow_mut().profile() = p;
+                let adjusted = if notes.is_empty() { String::new() } else { format!(" ({} values adjusted)", notes.len()) };
+                self.status(&format!("Imported{adjusted}; press Apply to store it on the controller"), false);
+                self.refresh_all();
+            }
+        }
+    }
+
+    pub fn copy_slot(&self) {
         let Some(win) = self.window.get() else { return };
-        let (slot, text) = {
+        win.clipboard().set_text(&export_profile(self.model.borrow_mut().profile()));
+        self.status("Copied to the clipboard as JSON", false);
+    }
+
+    pub fn paste_slot(self: &Rc<Self>) {
+        let Some(win) = self.window.get() else { return };
+        let (clipboard, app) = (win.clipboard(), self.clone());
+        glib::spawn_future_local(async move {
+            match clipboard.read_text_future().await {
+                Ok(Some(t)) => app.import_text(&t),
+                Ok(None) => app.status("The clipboard is empty", true),
+                Err(e) => app.status(&format!("Clipboard: {e}"), true),
+            }
+        });
+    }
+
+    fn file_dialog(&self, title: &str) -> gtk::FileDialog {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Profiles (JSON)"));
+        filter.add_pattern("*.json");
+        gtk::FileDialog::builder().title(title).default_filter(&filter).modal(true).build()
+    }
+
+    pub fn export_slot(self: &Rc<Self>) {
+        let (name, text) = {
             let mut m = self.model.borrow_mut();
-            (m.slot, export_profile(m.profile()))
+            (m.title(m.slot), export_profile(m.profile()))
         };
-        win.clipboard().set_text(&text);
-        self.status(&format!("{} copied to the clipboard as JSON", slot_name(slot)), false);
+        let dialog = self.file_dialog("Export profile");
+        dialog.set_initial_name(Some(&format!("{}.json", name.replace('/', "-"))));
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(file) = dialog.save_future(app.window.get()).await else { return };
+            let Some(path) = file.path() else { return };
+            match std::fs::write(&path, text) {
+                Ok(()) => app.status(&format!("Exported to {}", path.display()), false),
+                Err(e) => app.status(&format!("{}: {e}", path.display()), true),
+            }
+        });
     }
 
     pub fn import_slot(self: &Rc<Self>) {
-        let Some(win) = self.window.get() else { return };
-        let clipboard = win.clipboard();
-        let weak = Rc::downgrade(self);
+        let (dialog, app) = (self.file_dialog("Import profile"), self.clone());
         glib::spawn_future_local(async move {
-            let res = clipboard.read_text_future().await;
-            let Some(app) = weak.upgrade() else { return };
-            let text = match res {
-                Ok(Some(t)) => t.to_string(),
-                Ok(None) => return app.status("clipboard: empty", true),
-                Err(e) => return app.status(&format!("clipboard: {e}"), true),
-            };
-            match import_profile(&text) {
-                Err(e) => app.status(&format!("import failed: {e}"), true),
-                Ok(mut p) => {
-                    let notes = normalize_profile(&mut p, app.product());
-                    let slot = {
-                        let mut m = app.model.borrow_mut();
-                        *m.profile() = p;
-                        m.slot
-                    };
-                    let adj = if notes.is_empty() { String::new() } else { format!(" ({} values adjusted)", notes.len()) };
-                    app.status(&format!("imported into {}{adj}; not written yet", slot_name(slot)), false);
-                    app.refresh_all();
-                }
+            let Ok(file) = dialog.open_future(app.window.get()).await else { return };
+            let Some(path) = file.path() else { return };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => app.import_text(&text),
+                Err(e) => app.status(&format!("{}: {e}", path.display()), true),
+            }
+        });
+    }
+
+    // ---- backup ---------------------------------------------------------------------------------
+
+    pub fn backup_now(self: &Rc<Self>) {
+        let work = |ctl: Option<Controller>, _: &Progress| {
+            let Some(mut ctl) = ctl else { return (None, Err("not connected".to_string())) };
+            let r = backup::save_automatic(&mut ctl);
+            (Some(ctl), r)
+        };
+        self.run_job("Saving a backup", work, |app, r| match r {
+            Ok(dir) => app.status(&format!("Backup: {}", dir.display()), false),
+            Err(e) => app.status(&format!("Backup failed: {e}"), true),
+        });
+    }
+
+    pub fn restore_backup(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::builder().title("Backup to restore").modal(true).build();
+        if let Some(root) = backup::default_root().filter(|r| r.is_dir()) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(root)));
+        }
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(folder) = dialog.select_folder_future(app.window.get()).await else { return };
+            let Some(dir) = folder.path() else { return };
+            if let Err(e) = backup::load(&dir) {
+                return app.status(&format!("Not a complete backup: {e}"), true);
+            }
+            let question = gtk::AlertDialog::builder()
+                .message("Restore this backup?")
+                .detail(format!(
+                    "All profiles, the Shift layer and the dock settings on the controller are replaced with those \
+                     from {}. This can take two minutes.",
+                    dir.file_name().unwrap_or_default().to_string_lossy()
+                ))
+                .buttons(["Cancel", "Restore"])
+                .cancel_button(0)
+                .default_button(1)
+                .modal(true)
+                .build();
+            if question.choose_future(app.window.get()).await == Ok(1) {
+                app.restore_from(dir);
+            }
+        });
+    }
+
+    pub fn restore_from(self: &Rc<Self>, dir: PathBuf) {
+        let first = self.backup_first();
+        let work = move |ctl: Option<Controller>, p: &Progress| {
+            let Some(mut ctl) = ctl else { return (None, (Err("not connected".to_string()), None)) };
+            let r = first(&mut ctl).and_then(|_| backup::restore(&mut ctl, &dir, Some(&mut |d, t| p.set(d, t))));
+            let now = read_snapshot(&mut ctl).ok();
+            (Some(ctl), (r, now))
+        };
+        self.run_job("Restoring the backup", work, |app, (r, now)| {
+            if let Some(s) = now {
+                app.take_snapshot(s);
+            }
+            match r {
+                Ok(()) => app.status("The backup is restored", false),
+                Err(e) => app.status(&format!("Restoring failed: {e}"), true),
             }
         });
     }
 
     pub fn test_rumble(&self, triggers: bool) {
         let motor = self.model.borrow_mut().profile()["BasicInfo"]["motor"].clone();
-        let lvl = |k: &str| (as_int(&motor[k]).unwrap_or(3).clamp(0, 4) * 255 / 4) as u8;
+        let lvl = |k: &str| (as_int(&motor[k]).unwrap_or(3).clamp(0, 4) * 25) as u8;
         let res = match self.ctl.borrow_mut().as_mut() {
             None => return,
-            Some(c) => {
-                if triggers {
-                    c.rumble(lvl("ltMotor"), lvl("rtMotor"), 0, 0, 600)
-                } else {
-                    c.rumble(0, 0, lvl("leftMotor"), lvl("rightMotor"), 600)
-                }
-            }
+            Some(c) if triggers => c.rumble(lvl("ltMotor"), lvl("rtMotor"), 0, 0, 600),
+            Some(c) => c.rumble(0, 0, lvl("leftMotor"), lvl("rightMotor"), 600),
         };
         if let Err(e) = res {
-            self.status(&format!("vibration test: {e}"), true);
+            self.status(&format!("Vibration test: {e}"), true);
         }
     }
 
@@ -660,90 +931,111 @@ impl App {
         for e in self.curve_editors.borrow().iter() {
             e.queue_draw();
         }
-        pages::update_overview(self);
+        pages::update_info(self);
         self.update_chrome();
     }
 
-    /// Header, slot buttons, apply button, banner.
+    fn update_battery(&self, w: &Widgets, live: &Live) {
+        if live.reports == 0 {
+            return w.battery.set_visible(false);
+        }
+        let (level, charging) = (live.stream.battery, live.stream.charging);
+        let text = format!("{level} %");
+        if w.battery_label.text() != text || !w.battery.is_visible() {
+            w.battery_label.set_text(&text);
+            w.battery.set_visible(true);
+        }
+        let step = (level as u32 + 5) / 10 * 10;
+        let icon = format!("battery-level-{step}{}-symbolic", if charging { "-charging" } else { "" });
+        if w.battery_icon.icon_name().as_deref() != Some(&icon) {
+            w.battery_icon.set_icon_name(Some(&icon));
+            w.battery.set_tooltip_text(Some(if charging { "Battery, charging" } else { "Battery" }));
+        }
+    }
+
+    /// Header, profile buttons, footer.
     pub fn update_chrome(&self) {
         let Some(w) = self.w.get() else { return }; // still building the window
-        let (dev, badge, simulated) = match self.ctl.borrow().as_ref() {
+        let connected = self.connected();
+        let busy = self.busy();
+        let device = match self.ctl.borrow().as_ref() {
             Some(c) => {
                 let i = c.info();
-                let dev = match i.model {
-                    Some(m) => format!("{}  ·  {}  ·  {}", m.name, m.edition, link_name(m.link)),
+                let mut dev = match i.model {
+                    Some(m) => format!("{} {} · {}", m.name, m.edition, link_name(m.link)),
                     None => format!("Unknown GameSir device {:04x}:{:04x}", i.identity.vid, i.identity.pid),
                 };
-                let mut badge = if i.simulated { "SIMULATOR".to_string() } else { String::new() };
-                if i.read_only {
-                    badge += if badge.is_empty() { "READ-ONLY" } else { " · READ-ONLY" };
+                if i.simulated {
+                    dev += " · simulator";
                 }
-                (dev, badge, Some(i.simulated))
+                if i.read_only {
+                    dev += " · read-only";
+                }
+                Some(dev)
             }
-            None => {
-                let dev = if self.opt.dry_run { "Simulator not connected".into() } else { self.scan_text.borrow().clone() };
-                (dev, String::new(), None)
-            }
+            None if busy => None, // keep the text while a job has the controller
+            None if self.opt.dry_run => Some("Simulator".into()),
+            None => Some(self.scan_text.borrow().clone()),
         };
-        let connected = simulated.is_some();
-        w.connect_button.set_label(if connected { "Disconnect" } else { "Connect" });
-        w.device_label.set_text(&dev);
-        w.mode_badge.set_text(&badge);
-        w.mode_badge.set_visible(!badge.is_empty());
+        if let Some(d) = device {
+            w.device_label.set_text(&d);
+        }
+        if !busy {
+            w.connect_button.set_label(if connected { "Disconnect" } else { "Connect" });
+            if !connected {
+                w.battery.set_visible(false);
+            }
+        }
+        let available = connected || self.opt.dry_run || self.scan_text.borrow().as_str() != "No controller";
+        w.connect_button.set_sensitive(!busy && available);
+        w.progress.set_visible(busy);
 
-        let (slot, active) = {
+        let scope = self.scope.get();
+        w.profile_bar.set_visible(scope == Scope::Profile);
+        w.actions.set_visible(scope != Scope::None);
+        let (slot, active, dirty) = {
             let m = self.model.borrow();
-            (m.slot, m.active_slot)
+            for s in 1..=PROFILE_SLOTS {
+                let mut label = m.title(s);
+                if m.active_slot == Some(s) {
+                    label += " (active)";
+                }
+                if connected && m.dirty(s) {
+                    label += " •";
+                }
+                w.slot_buttons[s].set_label(&label);
+            }
+            let dirty = if scope == Scope::Dock { m.dock_dirty() } else { m.dirty(m.slot) };
+            (m.slot, m.active_slot, connected && dirty)
         };
-        for s in 1..=PROFILE_SLOTS {
-            let b = &w.slot_buttons[s];
-            let mut label = if s == SHIFT_SLOT { "SHIFT".to_string() } else { format!("PROFILE {s}") };
-            if connected && self.dirty(s) {
-                label += " •";
-            }
-            b.set_label(&label);
-            if Some(s) == active {
-                b.add_css_class("bw-active-slot");
-            } else {
-                b.remove_css_class("bw-active-slot");
-            }
-            if s == slot && !b.is_active() {
-                b.set_active(true);
-            }
+        if !w.slot_buttons[slot].is_active() {
+            w.slot_buttons[slot].set_active(true);
         }
 
-        let mut can = self.can_write_profiles();
-        let blocked = if connected { self.unwritable_edits() } else { Vec::new() };
-        if can.is_ok() && !blocked.is_empty() {
-            can = Err(format!("These changes cannot be written yet:\n{}", blocked.join("\n")));
+        let mut can = self.can_write();
+        if can.is_ok() && dirty && scope == Scope::Profile {
+            let blocked = self.unwritable_edits();
+            if !blocked.is_empty() {
+                can = Err(format!("The controller has no place for:\n{}", blocked.join("\n")));
+            }
         }
-        let dirty = connected && self.dirty(slot);
         w.apply_button.set_sensitive(can.is_ok() && dirty);
         w.apply_button.set_tooltip_text(Some(match &can {
-            Ok(()) => "Write this profile to the controller",
+            Ok(()) => "Store the changes on the controller",
             Err(why) => why,
         }));
-        w.revert_button.set_sensitive(dirty);
-        w.activate_button.set_sensitive(self.can_send_commands() && Some(slot) != active && slot != SHIFT_SLOT);
-
-        let banner = match simulated {
-            Some(false) => {
-                "Prototype: gyro mode, calibration and lighting are not available yet. \
-                 Apply refuses changes it cannot write exactly (see its tooltip)."
-            }
-            Some(true) => "Simulator: nothing is sent to a real controller.",
-            None => "",
-        };
-        w.banner.set_text(banner);
-        w.banner.set_visible(!banner.is_empty());
+        w.revert_button.set_sensitive(dirty && !busy);
+        w.activate_button.set_sensitive(can.is_ok() && Some(slot) != active && slot != SHIFT_SLOT);
     }
 }
 
 // ---- window ---------------------------------------------------------------------------------------
 
-fn action_button(app: &Rc<App>, label: &str, tooltip: Option<&str>, action: fn(&Rc<App>)) -> gtk::Button {
+/// Window class (Wayland app_id / X11 WM_CLASS) = the app name.
+pub const WINDOW_CLASS: &str = "bulwark";
+
+fn button(app: &Rc<App>, label: &str, action: fn(&Rc<App>)) -> gtk::Button {
     let b = gtk::Button::with_label(label);
-    b.set_tooltip_text(tooltip);
     let weak = Rc::downgrade(app);
     b.connect_clicked(move |_| {
         if let Some(app) = weak.upgrade() {
@@ -753,18 +1045,64 @@ fn action_button(app: &Rc<App>, label: &str, tooltip: Option<&str>, action: fn(&
     b
 }
 
-/// Window class (Wayland app_id / X11 WM_CLASS) = the app name.
-pub const WINDOW_CLASS: &str = "bulwark";
+fn menu_button(app: &Rc<App>, win: &gtk::ApplicationWindow) -> gtk::MenuButton {
+    type Entry = (&'static str, &'static str, fn(&Rc<App>));
+    let sections: [&[Entry]; 3] = [
+        &[
+            ("import", "Import profile…", |a| a.import_slot()),
+            ("export", "Export profile…", |a| a.export_slot()),
+            ("copy", "Copy profile as JSON", |a| a.copy_slot()),
+            ("paste", "Paste profile from JSON", |a| a.paste_slot()),
+        ],
+        &[("reset", "Load the default settings", |a| a.reset_slot())],
+        &[("about", "About Bulwark", |a| show_about(a))],
+    ];
+    let menu = gio::Menu::new();
+    for entries in sections {
+        let section = gio::Menu::new();
+        for (name, label, action) in entries {
+            section.append(Some(label), Some(&format!("win.{name}")));
+            let a = gio::SimpleAction::new(name, None);
+            let (weak, action) = (Rc::downgrade(app), *action);
+            a.connect_activate(move |_, _| {
+                if let Some(app) = weak.upgrade() {
+                    action(&app);
+                }
+            });
+            win.add_action(&a);
+        }
+        menu.append_section(None, &section);
+    }
+    let b = gtk::MenuButton::new();
+    b.set_icon_name("open-menu-symbolic");
+    b.set_tooltip_text(Some("Menu"));
+    b.set_primary(true);
+    b.set_menu_model(Some(&menu));
+    b
+}
+
+fn show_about(app: &Rc<App>) {
+    let d = gtk::AboutDialog::builder()
+        .program_name("Bulwark")
+        .version(bulwark_core::VERSION)
+        .comments("Configuration tool for GameSir G7-family controllers.\nNot affiliated with GameSir.")
+        .website("https://github.com/TheElevatedOne/bulwark")
+        .license_type(gtk::License::Gpl30)
+        .logo_icon_name("bulwark")
+        .modal(true)
+        .build();
+    d.set_transient_for(app.window.get());
+    d.present();
+}
 
 pub fn build_window(app: &Rc<App>) -> gtk::ApplicationWindow {
     let win = gtk::ApplicationWindow::builder()
         .application(&app.gtk_app)
         .title("Bulwark")
-        .default_width(1060)
-        .default_height(720)
-        .decorated(false)
+        .icon_name("bulwark")
+        .default_width(1100)
+        .default_height(740)
         .build();
-    win.add_css_class("bw");
     win.connect_realize(|w| {
         if let Some(s) = w.surface() {
             if let Ok(t) = s.downcast::<gdk4_wayland::WaylandToplevel>() {
@@ -773,175 +1111,154 @@ pub fn build_window(app: &Rc<App>) -> gtk::ApplicationWindow {
         }
     });
     let _ = app.window.set(win.clone());
+    {
+        let weak = Rc::downgrade(app);
+        win.connect_close_request(move |_| match weak.upgrade() {
+            Some(app) => {
+                app.quit();
+                Propagation::Stop
+            }
+            None => Propagation::Proceed,
+        });
+    }
 
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    win.set_child(Some(&root));
-
-    // ---- header: brand + device | profile tabs (centred) | badge, connect, close
-    let header = gtk::CenterBox::new();
-    header.add_css_class("bw-header");
-    let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let brand = gtk::Label::new(Some("BULWARK"));
-    brand.add_css_class("bw-brand");
-    brand.set_xalign(0.0);
+    // ---- header bar: connect | title and device | battery, menu
+    let header = gtk::HeaderBar::new();
+    let connect_button = button(app, "Connect", |a| if a.connected() { a.disconnect(None) } else { a.connect() });
+    header.pack_start(&connect_button);
+    let titles = gtk::Box::new(Orientation::Vertical, 0);
+    titles.set_valign(Align::Center);
+    let title = gtk::Label::new(Some("Bulwark"));
+    title.add_css_class("title");
     let device_label = gtk::Label::new(None);
-    device_label.add_css_class("bw-device");
+    device_label.add_css_class("subtitle");
     device_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    device_label.set_max_width_chars(34);
-    device_label.set_xalign(0.0);
-    left.append(&brand);
-    left.append(&device_label);
-    header.set_start_widget(Some(&left));
+    titles.append(&title);
+    titles.append(&device_label);
+    header.set_title_widget(Some(&titles));
+    header.pack_end(&menu_button(app, &win));
+    let battery = gtk::Box::new(Orientation::Horizontal, 4);
+    let (battery_icon, battery_label) = (gtk::Image::new(), gtk::Label::new(None));
+    battery.append(&battery_icon);
+    battery.append(&battery_label);
+    battery.set_visible(false);
+    header.pack_end(&battery);
+    win.set_titlebar(Some(&header));
 
-    let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    tabs.add_css_class("bw-ptabs");
+    // ---- sidebar | profiles, page, footer
+    let root = gtk::Box::new(Orientation::Horizontal, 0);
+    win.set_child(Some(&root));
+    let sidebar = gtk::ListBox::new();
+    sidebar.add_css_class("navigation-sidebar");
+    sidebar.set_selection_mode(gtk::SelectionMode::Browse);
+    let sidebar_scroller = gtk::ScrolledWindow::builder().child(&sidebar).hscrollbar_policy(gtk::PolicyType::Never).build();
+    sidebar_scroller.set_size_request(190, -1);
+    root.append(&sidebar_scroller);
+    root.append(&gtk::Separator::new(Orientation::Vertical));
+    let main = gtk::Box::new(Orientation::Vertical, 0);
+    main.set_hexpand(true);
+    root.append(&main);
+
+    let profile_bar = gtk::Box::new(Orientation::Horizontal, 12);
+    profile_bar.add_css_class("toolbar");
+    let slots = gtk::Box::new(Orientation::Horizontal, 0);
+    slots.add_css_class("linked");
     let mut slot_buttons = vec![gtk::ToggleButton::new()]; // index 0 unused
     for s in 1..=PROFILE_SLOTS {
-        let label = if s == SHIFT_SLOT { "SHIFT".to_string() } else { format!("PROFILE {s}") };
-        let b = gtk::ToggleButton::with_label(&label);
-        b.add_css_class("bw-slot");
-        b.set_tooltip_text(Some(&slot_name(s)));
+        let b = gtk::ToggleButton::with_label(&slot_name(s));
+        b.set_tooltip_text(Some(&if s == SHIFT_SLOT {
+            "Shift layer: these settings apply while M is held".into()
+        } else {
+            slot_name(s)
+        }));
         if s > 1 {
             b.set_group(Some(&slot_buttons[1]));
         }
         let weak = Rc::downgrade(app);
         b.connect_toggled(move |t| {
-            if t.is_active() {
-                if let Some(app) = weak.upgrade() {
-                    app.select_slot(s);
-                }
+            if let (true, Some(app)) = (t.is_active(), weak.upgrade()) {
+                app.select_slot(s);
             }
         });
-        tabs.append(&b);
+        slots.append(&b);
         slot_buttons.push(b);
     }
     slot_buttons[1].set_active(true);
-    header.set_center_widget(Some(&tabs));
+    profile_bar.append(&slots);
+    let activate_button = button(app, "Make active", |a| a.activate_slot());
+    activate_button.set_tooltip_text(Some("Switch the controller to this profile"));
+    activate_button.set_hexpand(true);
+    activate_button.set_halign(Align::End);
+    profile_bar.append(&activate_button);
+    main.append(&profile_bar);
 
-    let right = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let mode_badge = gtk::Label::new(None);
-    mode_badge.add_css_class("bw-badge");
-    let connect_button = gtk::Button::with_label("Connect");
-    {
-        let weak = Rc::downgrade(app);
-        connect_button.connect_clicked(move |_| {
-            if let Some(app) = weak.upgrade() {
-                if app.connected() {
-                    app.disconnect(None);
-                } else {
-                    app.connect();
-                }
-            }
-        });
-    }
-    let quit = gtk::Button::with_label("✕");
-    quit.set_tooltip_text(Some("Quit"));
-    {
-        let win = win.clone();
-        quit.connect_clicked(move |_| win.close());
-    }
-    for w in [mode_badge.upcast_ref::<gtk::Widget>(), connect_button.upcast_ref(), quit.upcast_ref()] {
-        w.set_valign(gtk::Align::Center);
-        right.append(w);
-    }
-    header.set_end_widget(Some(&right));
-    root.append(&header);
-
-    // ---- page tabs (centred), like the original's top navigation
     let stack = gtk::Stack::new();
-    stack.set_transition_type(gtk::StackTransitionType::None);
-    type Build = fn(&Rc<App>) -> gtk::Widget;
-    let page_defs: [(&str, &str, Build); 7] = [
-        ("overview", "HOME", pages::page_overview),
-        ("buttons", "BUTTONS", pages::page_buttons),
-        ("sticks", "STICKS", pages::page_sticks),
-        ("motion", "MOTION", pages::page_motion),
-        ("triggers", "TRIGGERS", pages::page_triggers),
-        ("vibration", "VIBRATION", pages::page_vibration),
-        ("test", "BUTTON TEST", pages::page_test),
-    ];
-    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    nav.add_css_class("bw-nav");
-    nav.set_halign(gtk::Align::Center);
-    nav.set_hexpand(true);
-    let nav_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    nav_row.add_css_class("bw-navrow");
-    nav_row.append(&nav);
-    let mut first_tab: Option<gtk::ToggleButton> = None;
-    let mut wanted: Option<gtk::ToggleButton> = None;
-    for (id, title, build) in page_defs {
+    stack.set_vexpand(true);
+    let mut wanted = 0;
+    for (i, p) in pages::PAGES.iter().enumerate() {
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        let content = build(app);
-        content.add_css_class("bw-page");
-        scroller.set_child(Some(&content));
-        stack.add_named(&scroller, Some(id));
-        let t = gtk::ToggleButton::with_label(title);
-        t.add_css_class("bw-tab");
-        match &first_tab {
-            Some(f) => t.set_group(Some(f)),
-            None => first_tab = Some(t.clone()),
+        scroller.set_child(Some(&(p.build)(app)));
+        stack.add_named(&scroller, Some(p.id));
+        let item = gtk::Box::new(Orientation::Horizontal, 10);
+        item.append(&glyph(p.glyph));
+        item.append(&gtk::Label::new(Some(p.title)));
+        sidebar.append(&item);
+        if app.opt.page.as_deref() == Some(p.id) {
+            wanted = i;
         }
-        let st = stack.clone();
-        t.connect_toggled(move |tb| {
-            if tb.is_active() {
-                st.set_visible_child_name(id);
-            }
+    }
+    {
+        let (weak, stack) = (Rc::downgrade(app), stack.clone());
+        sidebar.connect_row_selected(move |_, row| {
+            let (Some(row), Some(app)) = (row, weak.upgrade()) else { return };
+            let p = &pages::PAGES[row.index() as usize];
+            stack.set_visible_child_name(p.id);
+            app.scope.set(p.scope);
+            app.update_chrome();
         });
-        if app.opt.page.as_deref() == Some(id) {
-            wanted = Some(t.clone());
-        }
-        nav.append(&t);
     }
-    if let Some(t) = wanted.or(first_tab) {
-        t.set_active(true);
-    }
-    root.append(&nav_row);
+    main.append(&stack);
 
-    let banner = gtk::Label::new(None);
-    banner.add_css_class("bw-banner");
-    banner.set_wrap(true);
-    banner.set_xalign(0.0);
-    root.append(&banner);
-
-    stack.set_vexpand(true);
-    root.append(&stack);
-
-    // ---- footer: status | profile actions | version
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.add_css_class("bw-footer");
+    let footer = gtk::ActionBar::new();
+    let state = gtk::Box::new(Orientation::Vertical, 4);
+    state.set_valign(Align::Center);
+    state.set_hexpand(true);
+    state.set_margin_start(6);
+    state.set_margin_end(12);
     let status_label = gtk::Label::new(None);
-    status_label.add_css_class("bw-status");
     status_label.set_xalign(0.0);
     status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    status_label.set_hexpand(true);
-    footer.append(&status_label);
-    let activate_button =
-        action_button(app, "Make active", Some("Switch the controller to this profile"), |a| a.activate_slot());
-    let exp = action_button(app, "Export", Some("Copy this profile as JSON"), |a| a.export_slot());
-    let imp = action_button(app, "Import", Some("Paste a profile JSON from the clipboard"), |a| a.import_slot());
-    let reset = action_button(app, "Default", None, |a| a.reset_slot());
-    let revert_button = action_button(app, "Revert", None, |a| a.revert());
-    let apply_button = action_button(app, "Apply", None, |a| a.apply());
-    apply_button.add_css_class("bw-apply");
-    for b in [&activate_button, &exp, &imp, &reset, &revert_button, &apply_button] {
-        footer.append(b);
-    }
-    let version = gtk::Label::new(Some(&format!("v{}", bulwark_core::VERSION)));
-    version.add_css_class("bw-version");
-    footer.append(&version);
-    root.append(&footer);
+    let progress = gtk::ProgressBar::new();
+    progress.set_visible(false);
+    state.append(&status_label);
+    state.append(&progress);
+    footer.pack_start(&state);
+    let actions = gtk::Box::new(Orientation::Horizontal, 6);
+    let revert_button = button(app, "Revert", |a| a.revert());
+    let apply_button = button(app, "Apply", |a| a.apply());
+    apply_button.add_css_class("suggested-action");
+    actions.append(&revert_button);
+    actions.append(&apply_button);
+    footer.pack_end(&actions);
+    main.append(&footer);
 
     let _ = app.w.set(Widgets {
         device_label,
-        mode_badge,
         connect_button,
+        battery,
+        battery_icon,
+        battery_label,
         status_label,
+        progress,
+        actions,
         apply_button,
         revert_button,
         activate_button,
-        banner,
+        profile_bar,
         slot_buttons,
+        stack,
     });
+    sidebar.select_row(sidebar.row_at_index(wanted as i32).as_ref());
     win
 }

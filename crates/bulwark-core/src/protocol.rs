@@ -11,7 +11,7 @@ pub mod cmd {
     pub const WRITE_RANGE: u8 = 0x03;
     /// [04 region addr_hi addr_lo len] -> 05 (verified)
     pub const READ_RANGE: u8 = 0x04;
-    /// [07 slot 1..4] -> 06 (verified)
+    /// [07 slot] -> 06 (verified); 1..4 = profile, 5 = Shift layer
     pub const SWITCH_PROFILE: u8 = 0x07;
     /// [09] -> 0A (verified)
     pub const VERSION: u8 = 0x09;
@@ -22,7 +22,7 @@ pub mod cmd {
     // Replies (GIP 0x10)
     /// [05 region addr_hi addr_lo len data..]
     pub const READ_REPLY: u8 = 0x05;
-    /// [06 00 ..]
+    /// [06 status]: 00 done, 01 busy (firmware 2.5.5: the session is stuck, see `Controller::renew_session`)
     pub const ACK: u8 = 0x06;
     /// [0A "0251" as UTF-16LE]
     pub const VERSION_REPLY: u8 = 0x0A;
@@ -30,12 +30,18 @@ pub mod cmd {
     pub const PROFILE_INDEX_REPLY: u8 = 0x0C;
     /// [0F 30 00 00 00 01] unsolicited: profile changed on the controller
     pub const NOTIFY: u8 = 0x0F;
-    /// ~62 Hz stream after F2 (sticks, IMU?); content not decoded
+    /// ~62 Hz stream after F2, see `StreamState`
     pub const STREAM: u8 = 0xE0;
-    /// Calibration (capture 2026-12-17): [FE 00 mask] starts, [FE 01 00] finishes; no reply frame.
+    /// Calibration: [FE type mask], type `CAL_*`, mask `CALIBRATE_*`; no reply frame, progress is in the stream.
     pub const CALIBRATE: u8 = 0xFE;
-    // Seen statically in Nexus, never on the wire: meaning and replies unknown. Not used.
-    //   0D light state, 21 (sent after every write, never answered), 23/24 USB mode, E2/E3 stick centre.
+    /// [21] -> 22 (firmware 2.5.5; 2.5.1 does not answer), see `UsbModeStatus`
+    pub const USB_MODE: u8 = 0x21;
+    pub const USB_MODE_REPLY: u8 = 0x22;
+    /// [23 <XInput type 06|08> <stored mode>] -> 24 status + the bytes of 22
+    pub const SET_USB_MODE: u8 = 0x23;
+    pub const SET_USB_MODE_REPLY: u8 = 0x24;
+    // Known, not used: 10 region addr_hi addr_lo len -> 11 (same data as 04 -> 05; Nexus reads with it after a
+    // "profile changed" notification), E2 side direction 00 offset -> E3 status (stick centre), 0D light state.
 }
 
 /// The region byte of 03/04 selects what is addressed; every region starts at address 0.
@@ -164,18 +170,59 @@ pub struct InputState {
     pub share: bool,
 }
 
-/// Calibration masks for `FE 00 mask` (bit layout inferred from the three calibrations Nexus ran).
-pub const CALIBRATE_TRIGGERS: u8 = 0x03;
-pub const CALIBRATE_STICKS: u8 = 0x0C;
+/// Calibration commands and masks as Nexus' builder makes them (`0x18493dc00`). The masks are the bits of
+/// `StreamState::calibration_passed`.
+pub const CAL_START: u8 = 0x00;
+/// Ends the calibration and stores the result.
+pub const CAL_FINISH: u8 = 0x01;
+/// Ends the calibration, keeps the stored one.
+pub const CAL_CANCEL: u8 = 0x02;
+pub const CALIBRATE_STICKS: u8 = 0x03;
+pub const CALIBRATE_TRIGGERS: u8 = 0x0C;
 pub const CALIBRATE_MOTION: u8 = 0x10;
+/// (bit, name) of the parts a calibration reports as passed.
+pub const CALIBRATION_PARTS: [(u8, &str); 5] =
+    [(0x01, "left stick"), (0x02, "right stick"), (0x04, "left trigger"), (0x08, "right trigger"), (0x10, "motion sensor")];
 
-/// Light region: dock ("pedestal") settings confirmed by labelled clicks (capture 2026-12-17).
-pub const DOCK_AUTO_ON_OFF: usize = 0x1F6;
-pub const DOCK_BRIGHTNESS: usize = 0x1F9;
-pub const DOCK_BRIGHTNESS_STEPS: [u8; 5] = [0, 25, 50, 75, 100];
+/// "0255" -> "2.5.5"; over the dongle both versions, "02550147" -> "2.5.5, dongle 1.4.7".
+pub fn firmware_name(raw: &str) -> String {
+    let one = |v: &str| {
+        let d = v.trim_start_matches('0').chars().map(String::from).collect::<Vec<_>>();
+        d.join(".")
+    };
+    match (raw.is_ascii(), raw.len()) {
+        (true, 4) => one(raw),
+        (true, 8) => format!("{}, dongle {}", one(&raw[..4]), one(&raw[4..])),
+        _ => raw.into(),
+    }
+}
 
-/// What only the app-mode `E0` stream reports (capture 2026-12-17, offsets from the E0 byte): the four back
-/// paddles and M at [53]/[54]; Xbox and Share at [7].
+/// Reply to `21` (and, after the status byte, to `23`): USB modes are 04 GIP app mode, 06 XInput, 08 XInputHID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbModeStatus {
+    pub running: u8,
+    /// The mode the controller goes back to by itself; `forced` when it was picked on the controller.
+    pub stored: u8,
+    pub forced: bool,
+    /// Where it goes when the app-mode keep-alive stops.
+    pub after_session: u8,
+    pub xinput_type: u8,
+}
+
+/// Parses [22 running stored forced after type] or [24 status running ...] into (status, modes).
+pub fn parse_usb_mode_reply(p: &[u8]) -> Option<(u8, UsbModeStatus)> {
+    let (status, m) = match *p.first()? {
+        cmd::USB_MODE_REPLY => (0, p.get(1..6)?),
+        cmd::SET_USB_MODE_REPLY => (*p.get(1)?, p.get(2..7)?),
+        _ => return None,
+    };
+    Some((
+        status,
+        UsbModeStatus { running: m[0], stored: m[1], forced: m[2] != 0, after_session: m[3], xinput_type: m[4] },
+    ))
+}
+
+/// The seven buttons that the standard GIP input report does not have (or only in part).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExtraState {
     pub l4: bool,
@@ -196,19 +243,104 @@ impl ExtraState {
     }
 }
 
+/// Buttons as three bytes of the stream: [hat | X 10 A 20 B 40 Y 80], [LB 01 RB 02 LT 04 RT 08 View 10 Menu 20
+/// LS 40 RS 80], [Xbox 01 Share 02 ..]. The hat is 0 = up, clockwise to 7, 0F = idle.
+pub const STREAM_BUTTONS: [(usize, u8, &str); 14] = [
+    (0, 0x20, "A"),
+    (0, 0x40, "B"),
+    (0, 0x10, "X"),
+    (0, 0x80, "Y"),
+    (1, 0x01, "LB"),
+    (1, 0x02, "RB"),
+    (1, 0x04, "LT"),
+    (1, 0x08, "RT"),
+    (1, 0x10, "View"),
+    (1, 0x20, "Menu"),
+    (1, 0x40, "LS"),
+    (1, 0x80, "RS"),
+    (2, 0x01, "Xbox"),
+    (2, 0x02, "Share"),
+];
+
+/// The app-mode stream (`E0`, ~62 Hz), as Nexus' parser reads it (`0x18452ca30`) and as captured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamState {
+    /// After the controller's own mapping: LX, LY, RX, RY, 0..255, centre 128.
+    pub sticks: [u8; 4],
+    /// After mapping: LT, RT, 0..254.
+    pub triggers: [u8; 2],
+    /// After mapping, see `STREAM_BUTTONS`.
+    pub buttons: [u8; 3],
+    /// What is physically pressed, same layout.
+    pub raw_buttons: [u8; 3],
+    pub extra: ExtraState,
+    /// Unprocessed stick positions, 0..65535, centre near 32768.
+    pub raw_sticks: [u16; 4],
+    pub raw_triggers: [u8; 2],
+    /// x, y, z; `GYRO_LSB_PER_DPS` counts per degree per second. Reads 0 while the controller lies still.
+    pub gyro: [i16; 3],
+    /// x, y, z; `ACCEL_LSB_PER_G` counts per g.
+    pub accel: [i16; 3],
+    pub calibration_mode: u8,
+    /// `CALIBRATION_PARTS` bits
+    pub calibration_passed: u8,
+    pub charging: bool,
+    /// Percent.
+    pub battery: u8,
+    /// The four profile LEDs, RGB.
+    pub leds: [[u8; 3]; 4],
+}
+
+pub const GYRO_LSB_PER_DPS: f64 = 16.4;
+pub const ACCEL_LSB_PER_G: f64 = 8192.0;
+
+impl StreamState {
+    /// Names of the pressed buttons after mapping (`raw` = as physically pressed); the hat comes first.
+    pub fn pressed(&self, raw: bool) -> Vec<&'static str> {
+        let b = if raw { &self.raw_buttons } else { &self.buttons };
+        const HAT: [&str; 8] = ["Up", "Up+Right", "Right", "Down+Right", "Down", "Down+Left", "Left", "Up+Left"];
+        let mut out: Vec<&str> = HAT.get((b[0] & 0x0F) as usize).copied().into_iter().collect();
+        out.extend(STREAM_BUTTONS.iter().filter(|(i, m, _)| b[*i] & m != 0).map(|(_, _, n)| *n));
+        if raw {
+            let e = self.extra;
+            let more = [(e.l4, "L4"), (e.r4, "R4"), (e.l5, "L5"), (e.r5, "R5"), (e.m, "M")];
+            out.extend(more.iter().filter(|(on, _)| *on).map(|(_, n)| *n));
+        }
+        out
+    }
+}
+
 /// Decodes a 0x10 reply payload that starts with E0.
-pub fn parse_stream_report(p: &[u8]) -> Option<ExtraState> {
-    if p.len() < 55 || p[0] != cmd::STREAM {
+pub fn parse_stream_report(p: &[u8]) -> Option<StreamState> {
+    if p.len() < 57 || p[0] != cmd::STREAM {
         return None;
     }
-    Some(ExtraState {
-        l4: p[53] & 0x08 != 0,
-        r4: p[53] & 0x10 != 0,
-        m: p[53] & 0x20 != 0,
-        l5: p[54] & 0x01 != 0,
-        r5: p[54] & 0x02 != 0,
-        guide: p[7] & 0x01 != 0,
-        share: p[7] & 0x02 != 0,
+    let le = |o: usize| i16::from_le_bytes([p[o], p[o + 1]]);
+    let rgb = |o: usize| [p[o], p[o + 1], p[o + 2]];
+    let raw = |i: usize| u16::from_le_bytes([p[43 + i], p[47 + i]]);
+    Some(StreamState {
+        sticks: [p[1], p[2], p[3], p[4]],
+        triggers: [p[8], p[9]],
+        buttons: [p[5], p[6], p[7]],
+        raw_buttons: [p[51], p[52], p[53] & 0x03],
+        extra: ExtraState {
+            l4: p[53] & 0x08 != 0,
+            r4: p[53] & 0x10 != 0,
+            m: p[53] & 0x20 != 0,
+            l5: p[54] & 0x01 != 0,
+            r5: p[54] & 0x02 != 0,
+            guide: p[7] & 0x01 != 0,
+            share: p[7] & 0x02 != 0,
+        },
+        raw_sticks: [raw(0), raw(1), raw(2), raw(3)],
+        raw_triggers: [p[55], p[56]],
+        gyro: [le(13), le(15), le(17)],
+        accel: [le(19), le(21), le(23)],
+        calibration_mode: p[26],
+        calibration_passed: p[27],
+        charging: p[28] == 1,
+        battery: p[29].min(100),
+        leds: [rgb(31), rgb(34), rgb(37), rgb(40)],
     })
 }
 
@@ -231,3 +363,14 @@ pub fn parse_input_report(p: &[u8], s: &mut InputState) -> bool {
 /// 16 entries, bit order of `InputState::buttons`.
 pub const INPUT_BUTTON_NAMES: [&str; 16] =
     ["Sync", "?", "Menu", "View", "A", "B", "X", "Y", "Up", "Down", "Left", "Right", "LB", "RB", "LS", "RS"];
+
+impl InputState {
+    /// Names of the pressed buttons.
+    pub fn pressed(&self) -> Vec<&'static str> {
+        let bits = INPUT_BUTTON_NAMES.iter().enumerate().filter(|(i, n)| self.buttons & (1 << i) != 0 && **n != "?");
+        let mut out: Vec<&str> = bits.map(|(_, n)| *n).collect();
+        out.extend(self.guide.then_some("Xbox"));
+        out.extend(self.share.then_some("Share"));
+        out
+    }
+}

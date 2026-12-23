@@ -9,45 +9,46 @@
 //! back in new sessions and restored byte for byte). The full field set is checked on hardware by writing a
 //! Nexus-made profile through `encode_profile()` and comparing the result with Nexus' own bytes.
 //!
-//! Profile region layout (480 bytes):
+//! Profile region layout (480 bytes). Every field comes from Nexus' own parser (REBUILD.md "Vendor parsers",
+//! `0x184918910`); most were also confirmed by labelled captures or on hardware:
 //!
 //! ```text
 //!   0x000  32  name, ASCII, zero padded
 //!   0x020   4  motors left, right, lt, rt = Nexus level (0..4) x 25
 //!   0x024   2  trigger vibration LT / RT: 00 from the game, 01 force, 02 sync
 //!   0x026   5  audio: enable, volume, mixer, micMute, micSensitivity
-//!   0x02B   2  swapLS2DPad: Nexus writes both bytes, 00 00 / 01 01
+//!   0x02B   2  swapLS2DPad: [on][value], Nexus writes 00 00 / 01 01
 //!   0x02D   1  dpadDiagonalLockEnable
+//!   0x02E   1  xinputAbxyChange, 0x02F switchAbxyChange (A/B and X/Y swapped)
 //!   0x030   1  report rate: 00 (250 Hz) / 01 (500 Hz, default) / 02 (1000 Hz)
+//!   0x031   1  sensorQuickMode (01 = one gyro at 1000 Hz, 00 = two gyros at 500 Hz)
 //!   0x032   1  joystick resolution: 00 = 12 bit .. 04 = 8 bit, i.e. 4 - extend.stickResolution
-//!   0x041  7x20 buttons Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2,
-//!              FR1, FR2: [?][count][target1][target2][target3][toggle][?], target = device_target_code(); the first
-//!              byte is 0x0A in the factory image and 00 after a Nexus save while Nexus exports turbo 0 for both
-//!   0x0CD  28  L2, 0x0E9 R2: [?][01][dz begin end antiBegin antiEnd][5 x ?][hair: 0x80|mode or 00, begin, end]
-//!              [01 type curvature][? ?][4 curve points x,y][?]
-//!   0x13C  32  left stick, 0x15C right: [01][rawEnabled][01][dz x4][01 type curvature][? ?][points x8][01]
-//!              [invert X][invert Y][axisRatio mouseDpi outputType][cross][wheel outline up under left right]
-//!   0x17C  32  ? (Nexus writes 01 at 0x17C)
-//!   0x19C  34  motion Aim, 0x1BE Tilt: [activate][triggerKey][X-axis mode][01][dz x4][01 type curvature][? ?]
-//!              [points x8][01][invert X][invert Y][invert yaw][axisRatio mouseDpi outputType][?][wheel x5]
+//!   0x033  13  animation block, always 0 on the G7 Pro
+//!   0x040  7x20 buttons Up, Under, Left, Right, L1, R1, L3, R3, CRO, CIR, SQU, TRI, PS, Sel, Sta, Camera, FL1, FL2,
+//!              FR1, FR2: KEY = [turbo on][turbo value][mapped 0/1][target1][target2][target3][toggle]
+//!   0x0CC  28  L2, 0x0E8 R2 (0x104 and 0x120 have the same shape and stay 0):
+//!              [turbo on][turbo value][DEADZONE][mapped][target1..3][toggle][hair: 0x80|mode or 00, begin, end][CURVE]
+//!   0x13C  32  left stick, 0x15C right (0x17C is a third one, unused): [01][rawEnabled][DEADZONE][CURVE]
+//!              [01][invert X][invert Y][ADVANCE]
+//!   0x19C  34  motion Aim, 0x1BE Tilt: [activate][triggerKey][X-axis mode][DEADZONE][CURVE]
+//!              [01][invert X][invert Y][invert yaw][ADVANCE]
+//!   DEADZONE 5   [01][begin][end][antiBegin][antiEnd]
+//!   CURVE    13  [01][type][curvature][x0 y0 = 0 0][x1 y1][x2 y2][x3 y3][FF FF]
+//!   ADVANCE  9   [axisRatio][mouseDpi][outputType][cross][targets: up, under, left, right, outline]
 //! ```
 //!
-//! Settings capture 3 (2026-12-17, one labelled click per write, REBUILD.md): confirmed 0x02B-0x02D, 0x032, the
-//! stick block's rawEnabled / invert / cross bytes (left stick; the right one is the same block + 0x20) and the
-//! motion flags Aim invert Y (0x1B3) / yaw (0x1B4) and Tilt invert X (0x1D4) / Y (0x1D5). Decrypted exports of
-//! the same steps gave the JSON names for rawEnabled, stickResolution and the stick invert flags. Aim invert X
-//! (0x1B2) and Tilt invert yaw (0x1D6) follow from the shared layout but were not clicked: decoded, not written.
-//! The X-axis mode byte is JSON orientation as a bit mask: 02 = 0 (yaw), 01 = 1 (roll), 03 = 2 (yaw + roll). Three
-//! byte/JSON pairs in Nexus' log of 2026-11-21 (Aim) agree with the click order 02 -> 01 -> 03 of capture 3. Tilt
-//! only has 02 / 01 in Nexus, so orientation 2 is not written there. The factory image has 00, which Nexus reads
-//! as 0 and saves as 02.
+//! Targets are `device_target_code()` values. The factory image has turbo value 0x0A with turbo off; Nexus saves
+//! 00 there. The X-axis mode byte is JSON orientation as a bit mask: 02 = 0 (yaw), 01 = 1 (roll), 03 = 2 (yaw +
+//! roll); Tilt only has 02 / 01 in Nexus, so orientation 2 is not written there. The factory image has 00, which
+//! Nexus reads as 0 and saves as 02. `mappingType`, `outputTriggerRange`, `stickSensitivity` and `autoSleep` are in
+//! Nexus' JSON for other controllers; the G7 Pro has no byte for them.
 //!
 //! Curve points: x = 255 (p - dzBegin) / (dzEnd - dzBegin), y = 255 p / 100, rounded half to even (.NET), then
 //! (255, 255). Bytes Nexus writes on every save without a JSON source ("01"/"02" flags) are written the same way.
 
 use crate::devices::Product;
 use crate::jsonx::{iv, json_eq, Json, JsonExt};
-use crate::names::{device_target_code, device_target_id};
+use crate::names::{self, device_target_code};
 use crate::profile::default_profile;
 use crate::protocol::PROFILE_BYTES;
 use serde_json::json;
@@ -61,19 +62,26 @@ const MOTORS: usize = 0x020;
 const TRIG_VIB: usize = 0x024;
 const AUDIO: usize = 0x026;
 const REPORT_RATE: usize = 0x030;
-const KEYS: usize = 0x041;
+const KEYS: usize = 0x040;
 const KEY_STRIDE: usize = 7;
 const MOTOR_KEYS: [&str; 4] = ["leftMotor", "rightMotor", "ltMotor", "rtMotor"];
 const BUTTONS: [&str; 20] = [
     "Up", "Under", "Left", "Right", "L1", "R1", "L3", "R3", "CRO", "CIR", "SQU", "TRI", "PS", "Sel", "Sta", "Camera",
     "FL1", "FL2", "FR1", "FR2",
 ];
-const WHEEL: [&str; 5] = ["outline", "up", "under", "left", "right"];
-const TRIGGERS: [(&str, &str, usize); 2] = [("KeyProfiles", "L2", 0x0CD), ("KeyProfiles", "R2", 0x0E9)];
+/// Byte order of the direction targets. Nexus' parser reads the outer ring last, unlike its JSON.
+const WHEEL: [&str; 5] = ["up", "under", "left", "right", "outline"];
+const TRIGGERS: [(&str, &str, usize); 2] = [("KeyProfiles", "L2", 0x0CC), ("KeyProfiles", "R2", 0x0E8)];
 const STICKS: [(&str, &str, usize); 2] = [("Sticks", "Left", 0x13C), ("Sticks", "Right", 0x15C)];
 const MOTION: [(&str, &str, usize); 2] = [("Motion", "Aim", 0x19C), ("Motion", "Tilt", 0x1BE)];
 const SWAP_LS_DPAD: usize = 0x02B; // and 0x02C
-const DPAD_DIAGONAL_LOCK: usize = 0x02D;
+/// On/off fields of BasicInfo.extend with one byte each.
+const EXTEND_FLAGS: [(usize, &str); 4] = [
+    (0x02D, "dpadDiagonalLockEnable"),
+    (0x02E, "xinputAbxyChange"),
+    (0x02F, "switchAbxyChange"),
+    (0x031, "sensorQuickMode"),
+];
 const STICK_RESOLUTION: usize = 0x032;
 /// Motion block flags: (offset in the block, advanceMap key).
 const MOTION_FLAGS: [(usize, &str); 3] =
@@ -81,14 +89,6 @@ const MOTION_FLAGS: [(usize, &str); 3] =
 
 /// Motion block + 2, indexed by JSON orientation (0 yaw, 1 roll, 2 yaw + roll).
 const ORIENTATION_BYTES: [u8; 3] = [2, 1, 3];
-
-/// The motion flags that a labelled capture confirmed for this block (the others are decoded only).
-fn motion_flag_writable(side: &str, key: &str) -> bool {
-    match side {
-        "Aim" => key != "reverseHorizontal",
-        _ => key != "reverseHorizontal_Yaw",
-    }
-}
 
 fn round_even(v: f64) -> i64 {
     v.round_ties_even() as i64
@@ -103,10 +103,7 @@ fn target_code(id: &Json) -> Option<u8> {
 }
 
 fn target_name(code: u8) -> Json {
-    match device_target_id(code) {
-        Some(id) => json!(id),
-        None => json!(format!("?{code}")),
-    }
+    json!(names::target_name(code))
 }
 
 // ---- shared pieces ------------------------------------------------------------------------------
@@ -162,26 +159,63 @@ fn get_curve(b: &[u8], hdr: usize, pts: usize, c: &mut Json, dz: &Json) {
     *c.at("points") = Json::Array(points);
 }
 
-fn put_advance(b: &mut [u8], o: usize, wheel: usize, a: &Json) {
+/// Writes a button's record: `turbo` = offset of [on][value], `map` = offset of [mapped][target1..3][toggle].
+fn put_key(b: &mut [u8], turbo: usize, map: usize, k: &Json) {
+    let value = u8c(iv(&k["turbo"], 0));
+    if value != turbo_value(b, turbo) {
+        b[turbo] = (value != 0) as u8; // Nexus saves "off" as 00 00
+        b[turbo + 1] = value;
+    }
+    let codes: Vec<Option<u8>> = k["mapKeys"].as_array().map(|a| a.iter().map(target_code).collect()).unwrap_or_default();
+    if codes.iter().any(|c| c.is_none()) {
+        return; // unknown code: keep what is stored
+    }
+    let codes: Vec<u8> = codes.into_iter().flatten().filter(|c| *c != 0).take(3).collect();
+    b[map] = !codes.is_empty() as u8; // a flag, not a count: Nexus' parser only accepts 01
+    for t in 0..3 {
+        b[map + 1 + t] = codes.get(t).copied().unwrap_or(0);
+    }
+    b[map + 4] = (iv(&k["toggleOnPress"], 0) != 0) as u8;
+}
+
+fn turbo_value(b: &[u8], turbo: usize) -> u8 {
+    if b[turbo] != 0 {
+        b[turbo + 1]
+    } else {
+        0
+    }
+}
+
+fn get_key(b: &[u8], turbo: usize, map: usize, k: &mut Json) {
+    *k.at("turbo") = json!(turbo_value(b, turbo));
+    let targets = b[map + 1..map + 4].iter().filter(|c| b[map] != 0 && **c != 0);
+    *k.at("mapKeys") = Json::Array(targets.map(|c| target_name(*c)).collect());
+    *k.at("toggleOnPress") = json!(b[map + 4] != 0); // hardware test 2026-11-21: held until pressed again
+}
+
+/// ADVANCE: [axisRatio][mouseDpi][outputType][cross][five targets]
+fn put_advance(b: &mut [u8], o: usize, a: &Json) {
     b[o] = u8c(iv(&a["axisRatio"], 50));
     b[o + 1] = u8c(iv(&a["mouseDpi"], 50));
     b[o + 2] = u8c(iv(&a["outputType"], 0));
+    b[o + 3] = u8c(iv(&a["cross"], 0).clamp(0, 100));
     for (i, w) in WHEEL.iter().enumerate() {
         if let Some(code) = target_code(&a["wheelMapping"][*w]) {
-            b[wheel + i] = code;
+            b[o + 4 + i] = code;
         }
     }
 }
 
-fn get_advance(b: &[u8], o: usize, wheel: usize, a: &mut Json) {
+fn get_advance(b: &[u8], o: usize, a: &mut Json) {
     if b[o] == 0 && b[o + 1] == 0 {
         return; // factory image: nothing stored
     }
     *a.at("axisRatio") = json!(b[o]);
     *a.at("mouseDpi") = json!(b[o + 1]);
     *a.at("outputType") = json!(b[o + 2]);
+    *a.at("cross") = json!(b[o + 3]);
     for (i, w) in WHEEL.iter().enumerate() {
-        *a.at("wheelMapping").at(w) = target_name(b[wheel + i]);
+        *a.at("wheelMapping").at(w) = target_name(b[o + 4 + i]);
     }
 }
 
@@ -210,7 +244,7 @@ pub fn default_profile_image(_product: Product) -> Vec<u8> {
         b[*off..*off + bytes.len()].copy_from_slice(bytes);
     }
     for i in 0..20 {
-        b[KEYS + KEY_STRIDE * i] = 0x0A;
+        b[KEYS + KEY_STRIDE * i + 1] = 0x0A; // turbo value, turbo itself is off
     }
     b[0x0CD] = 0x0A;
     b[0x0E9] = 0x0A;
@@ -245,43 +279,44 @@ pub fn decode_profile(b: &[u8], product: Product) -> Option<Json> {
         let ex = basic.at("extend");
         *ex.at("reportRate") = json!(b[REPORT_RATE]); // 00 / 01 (500 Hz, default) / 02 (1000 Hz)
         *ex.at("swapLS2DPad") = json!(b[SWAP_LS_DPAD] != 0);
-        *ex.at("dpadDiagonalLockEnable") = json!(b[DPAD_DIAGONAL_LOCK] != 0);
+        for (o, k) in EXTEND_FLAGS {
+            if ex.get(k).is_some() {
+                *ex.at(k) = json!(b[o] != 0);
+            }
+        }
         if product == Product::G7Pro {
             *ex.at("stickResolution") = json!(4 - (b[STICK_RESOLUTION] as i64).min(4));
         }
     }
     for (i, button) in BUTTONS.iter().enumerate() {
         let o = KEYS + KEY_STRIDE * i;
-        let k = out.at("KeyProfiles").at(button).at("key");
-        let count = (b[o + 1] as usize).min(3);
-        *k.at("mapKeys") = Json::Array((0..count).map(|t| target_name(b[o + 2 + t])).collect());
-        *k.at("toggleOnPress") = json!(b[o + 5] != 0); // hardware test 2026-11-21: held until pressed again
+        get_key(b, o, o + 2, out.at("KeyProfiles").at(button).at("key"));
     }
     for (a, s, o) in TRIGGERS {
         let e = out.at(a).at(s);
-        get_deadzone(b, o + 1, e.at("deadzone"));
+        get_key(b, o, o + 7, e.at("key"));
+        get_deadzone(b, o + 2, e.at("deadzone"));
         let h = e.at("hairTrigger");
         // 0x80 | mode when on, 00 when off (factory 01 = off with mode 1)
-        let hb = b[o + 0x0B];
+        let hb = b[o + 0x0C];
         *h.at("enabled") = json!(hb & 0x80 != 0);
         if hb & 0x7F != 0 {
             *h.at("mode") = json!(hb & 0x7F);
         }
-        *h.at("beginRange") = json!(b[o + 0x0C]);
-        *h.at("endRange") = json!(b[o + 0x0D]);
+        *h.at("beginRange") = json!(b[o + 0x0D]);
+        *h.at("endRange") = json!(b[o + 0x0E]);
         let dz = e["deadzone"].clone();
-        get_curve(b, o + 0x0E, o + 0x13, e.at("curve"), &dz);
+        get_curve(b, o + 0x0F, o + 0x14, e.at("curve"), &dz);
     }
     for (a, s, o) in STICKS {
         let e = out.at(a).at(s);
         get_deadzone(b, o + 2, e.at("deadzone"));
         let dz = e["deadzone"].clone();
         get_curve(b, o + 7, o + 0x0C, e.at("curve"), &dz);
-        get_advance(b, o + 0x17, o + 0x1B, e.at("advanceMap"));
+        get_advance(b, o + 0x17, e.at("advanceMap"));
         *e.at("rawEnabled") = json!(b[o + 1] != 0);
         *e.at("advanceMap").at("reverseHorizontal") = json!(b[o + 0x15] != 0);
         *e.at("advanceMap").at("reverseVertical") = json!(b[o + 0x16] != 0);
-        *e.at("advanceMap").at("cross") = json!(b[o + 0x1A]);
     }
     for (a, s, o) in MOTION {
         let e = out.at(a).at(s);
@@ -291,7 +326,7 @@ pub fn decode_profile(b: &[u8], product: Product) -> Option<Json> {
         get_deadzone(b, o + 3, e.at("deadzone"));
         let dz = e["deadzone"].clone();
         get_curve(b, o + 8, o + 0x0D, e.at("curve"), &dz);
-        get_advance(b, o + 0x19, o + 0x1D, e.at("advanceMap"));
+        get_advance(b, o + 0x19, e.at("advanceMap"));
         for (off, key) in MOTION_FLAGS {
             *e.at("advanceMap").at(key) = json!(b[o + off] != 0);
         }
@@ -336,34 +371,28 @@ pub fn encode_profile(p: &Json, base: &[u8]) -> Vec<u8> {
     let swap = (iv(&ex["swapLS2DPad"], 0) != 0) as u8;
     b[SWAP_LS_DPAD] = swap; // Nexus writes both bytes
     b[SWAP_LS_DPAD + 1] = swap;
-    b[DPAD_DIAGONAL_LOCK] = (iv(&ex["dpadDiagonalLockEnable"], 0) != 0) as u8;
+    for (o, k) in EXTEND_FLAGS {
+        if !ex[k].is_null() {
+            b[o] = (iv(&ex[k], 0) != 0) as u8;
+        }
+    }
     if ex["stickResolution"].is_number() {
         b[STICK_RESOLUTION] = u8c(4 - iv(&ex["stickResolution"], 4).clamp(0, 4));
     }
 
     for (i, button) in BUTTONS.iter().enumerate() {
         let o = KEYS + KEY_STRIDE * i;
-        let k = &p["KeyProfiles"][*button]["key"];
-        // b[o]: 0x0A in the factory image, 00 after any Nexus save, but Nexus exports turbo 0 for both: not mapped.
-        let codes: Vec<Option<u8>> = k["mapKeys"].as_array().map(|a| a.iter().map(target_code).collect()).unwrap_or_default();
-        if codes.iter().any(|c| c.is_none()) {
-            continue; // unknown code: keep
-        }
-        let codes: Vec<u8> = codes.into_iter().flatten().take(3).collect();
-        b[o + 5] = (iv(&k["toggleOnPress"], 0) != 0) as u8; // Nexus writes 01 for on
-        b[o + 1] = codes.len() as u8;
-        for t in 0..3 {
-            b[o + 2 + t] = codes.get(t).copied().unwrap_or(0);
-        }
+        put_key(&mut b, o, o + 2, &p["KeyProfiles"][*button]["key"]);
     }
     for (a, s, o) in TRIGGERS {
         let e = &p[a][s];
-        put_deadzone(&mut b, o + 1, &e["deadzone"]);
+        put_key(&mut b, o, o + 7, &e["key"]);
+        put_deadzone(&mut b, o + 2, &e["deadzone"]);
         let h = &e["hairTrigger"];
-        b[o + 0x0B] = if iv(&h["enabled"], 0) != 0 { u8c(0x80 | (iv(&h["mode"], 1) & 0x7F)) } else { 0 };
-        b[o + 0x0C] = u8c(iv(&h["beginRange"], 10));
-        b[o + 0x0D] = u8c(iv(&h["endRange"], 90));
-        put_curve(&mut b, o + 0x0E, o + 0x13, &e["curve"], &e["deadzone"]);
+        b[o + 0x0C] = if iv(&h["enabled"], 0) != 0 { u8c(0x80 | (iv(&h["mode"], 1) & 0x7F)) } else { 0 };
+        b[o + 0x0D] = u8c(iv(&h["beginRange"], 10));
+        b[o + 0x0E] = u8c(iv(&h["endRange"], 90));
+        put_curve(&mut b, o + 0x0F, o + 0x14, &e["curve"], &e["deadzone"]);
     }
     for (a, s, o) in STICKS {
         let e = &p[a][s];
@@ -375,8 +404,7 @@ pub fn encode_profile(p: &Json, base: &[u8]) -> Vec<u8> {
         let a = &e["advanceMap"];
         b[o + 0x15] = (iv(&a["reverseHorizontal"], 0) != 0) as u8;
         b[o + 0x16] = (iv(&a["reverseVertical"], 0) != 0) as u8;
-        put_advance(&mut b, o + 0x17, o + 0x1B, a);
-        b[o + 0x1A] = u8c(iv(&a["cross"], 0).clamp(0, 100));
+        put_advance(&mut b, o + 0x17, a);
     }
     b[0x17C] = 1; // written by Nexus on every save
     for (a, s, o) in MOTION {
@@ -393,11 +421,9 @@ pub fn encode_profile(p: &Json, base: &[u8]) -> Vec<u8> {
         put_curve(&mut b, o + 8, o + 0x0D, &e["curve"], &e["deadzone"]);
         b[o + 0x15] = 1; // written by Nexus on every save
         for (off, key) in MOTION_FLAGS {
-            if motion_flag_writable(s, key) {
-                b[o + off] = (iv(&e["advanceMap"][key], 0) != 0) as u8;
-            }
+            b[o + off] = (iv(&e["advanceMap"][key], 0) != 0) as u8;
         }
-        put_advance(&mut b, o + 0x19, o + 0x1D, &e["advanceMap"]);
+        put_advance(&mut b, o + 0x19, &e["advanceMap"]);
     }
     b
 }
@@ -437,13 +463,12 @@ pub const WRITABLE_PATHS: &[&str] = &[
     "/BasicInfo/ProfileName",
     "/BasicInfo/motor/*",
     "/BasicInfo/audio/*",
-    "/BasicInfo/extend/{reportRate,swapLS2DPad,dpadDiagonalLockEnable,stickResolution}",
-    "/KeyProfiles/<button>/key/{mapKeys (one known target),toggleOnPress}",
+    "/BasicInfo/extend/{reportRate,swapLS2DPad,dpadDiagonalLockEnable,xinputAbxyChange,switchAbxyChange}",
+    "/BasicInfo/extend/{sensorQuickMode,stickResolution}",
+    "/KeyProfiles/<button>/key/{mapKeys,toggleOnPress,turbo}",
     "/KeyProfiles/{L2,R2}/{deadzone,hairTrigger,curve}",
     "/Sticks/*/{rawEnabled,deadzone,curve}",
-    "/Sticks/*/advanceMap/{axisRatio,mouseDpi,outputType,cross,reverseHorizontal,reverseVertical,wheelMapping}",
     "/Motion/*/{activateBehavior,triggerKey,orientation (Tilt: 0 or 1),deadzone,curve}",
-    "/Motion/*/advanceMap/{axisRatio,mouseDpi,outputType,wheelMapping}",
-    "/Motion/Aim/advanceMap/{reverseVertical,reverseHorizontal_Yaw}",
-    "/Motion/Tilt/advanceMap/{reverseHorizontal,reverseVertical}",
+    "/{Sticks,Motion}/*/advanceMap/{axisRatio,mouseDpi,outputType,cross,wheelMapping}",
+    "/{Sticks,Motion}/*/advanceMap/{reverseHorizontal,reverseVertical}, /Motion/*/advanceMap/reverseHorizontal_Yaw",
 ];

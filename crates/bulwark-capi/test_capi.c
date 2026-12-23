@@ -21,7 +21,7 @@ int main(void) {
     CHECK(bw_get_profile_index(dev) == 1);
     CHECK(bw_set_profile_index(dev, 4) == BW_OK && bw_get_profile_index(dev) == 4);
     char* fw = bw_get_firmware_version(dev);
-    CHECK(fw && strcmp(fw, "0251") == 0);
+    CHECK(fw && strcmp(fw, "0255") == 0);
     bw_free(fw);
     char* json = bw_read_profile_json(dev, 1);
     CHECK(json && strstr(json, "KeyProfiles"));

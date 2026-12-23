@@ -4,7 +4,6 @@
 #![allow(clippy::missing_safety_doc)]
 
 use bulwark_core::profile::{import_profile, normalize_profile};
-use bulwark_core::usb::{mark_session_ended, restore_app_mode};
 use bulwark_core::{open_simulated_controller, open_usb_controller, Controller, ControllerOptions, Error};
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -102,20 +101,15 @@ pub extern "C" fn bw_open_simulated(pid: u16) -> *mut BwDevice {
     Box::into_raw(Box::new(BwDevice { ctl: Some(ctl), error: CString::default() }))
 }
 
-/// Closes the device; if a config session ran, waits for the controller to leave app mode and switches it back.
+/// Closes the device; if a config session ran, this waits until the controller is back in the mode it was found in.
 #[no_mangle]
 pub unsafe extern "C" fn bw_close(dev: *mut BwDevice) {
     if dev.is_null() {
         return;
     }
     let mut dev = Box::from_raw(dev);
-    let Some(ctl) = dev.ctl.take() else { return };
-    let restore = ctl.app_session_started() && !ctl.info().simulated;
-    let path = ctl.info().identity.bus_path.clone();
-    drop(ctl); // releases the interface and re-attaches the kernel driver
-    if restore {
-        let _ = restore_app_mode(&path, 12000);
-        mark_session_ended();
+    if let Some(ctl) = dev.ctl.take() {
+        let _ = catch_unwind(AssertUnwindSafe(|| ctl.close()));
     }
 }
 

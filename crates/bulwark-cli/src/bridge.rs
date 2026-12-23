@@ -11,32 +11,83 @@
 //!   M                BTN_TRIGGER_HAPPY9 (the pad itself also switches to its Shift layer while M is held)
 //!
 //! Rumble from games (FF_RUMBLE) is passed on as GIP rumble.
+//!
+//! A second device, "... Motion Sensors", carries the accelerometer (ABS_X/Y/Z) and the gyro (ABS_RX/RY/RZ) with
+//! INPUT_PROP_ACCELEROMETER, the way the kernel's PlayStation and Switch drivers do it.
 
 use bulwark_core::controller::Controller;
 use bulwark_core::gip::{self, Frame};
-use bulwark_core::protocol::{parse_input_report, parse_stream_report, ExtraState, InputState};
+use crate::live::{catch_signals, stopped};
+use bulwark_core::protocol::{
+    parse_input_report, parse_stream_report, ExtraState, InputState, StreamState, ACCEL_LSB_PER_G, GYRO_LSB_PER_DPS,
+};
 use evdev::uinput::VirtualDevice;
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventSummary, EventType, FFEffectCode, FFEffectData,
-    FFEffectKind, InputEvent, InputId, KeyCode, UInputCode, UinputAbsSetup,
+    FFEffectKind, InputEvent, InputId, KeyCode, MiscCode, PropType, UInputCode, UinputAbsSetup,
 };
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-static STOP: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// Print every key change, and the report rates once a second.
+    pub log: bool,
+    /// Create the motion sensor device.
+    pub motion: bool,
+}
 
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+impl Default for Options {
+    fn default() -> Self {
+        Options { log: false, motion: true }
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
 struct Pad {
     input: InputState,
-    extra: ExtraState,
-    seen_stream: bool,
+    stream: StreamState,
+}
+
+/// Units per °/s, as the kernel's PlayStation driver has it.
+const GYRO_RESOLUTION: i32 = 1024;
+const MOTION_AXES: [AbsoluteAxisCode; 6] = [
+    AbsoluteAxisCode::ABS_X,
+    AbsoluteAxisCode::ABS_Y,
+    AbsoluteAxisCode::ABS_Z,
+    AbsoluteAxisCode::ABS_RX,
+    AbsoluteAxisCode::ABS_RY,
+    AbsoluteAxisCode::ABS_RZ,
+];
+
+fn build_motion_device(vid: u16, pid: u16, version: u16) -> std::io::Result<VirtualDevice> {
+    let mut props = AttributeSet::<PropType>::new();
+    props.insert(PropType::ACCELEROMETER);
+    let mut msc = AttributeSet::<MiscCode>::new();
+    msc.insert(MiscCode::MSC_TIMESTAMP);
+    let mut b = VirtualDevice::builder()?
+        .name("GameSir G7 Pro (Bulwark) Motion Sensors")
+        .input_id(InputId::new(BusType::BUS_USB, vid, pid, version))
+        .with_properties(&props)?
+        .with_msc(&msc)?;
+    let gyro_max = (32768.0 / GYRO_LSB_PER_DPS) as i32 * GYRO_RESOLUTION;
+    for (i, axis) in MOTION_AXES.into_iter().enumerate() {
+        let (max, resolution) = if i < 3 { (32768, ACCEL_LSB_PER_G as i32) } else { (gyro_max, GYRO_RESOLUTION) };
+        b = b.with_absolute_axis(&UinputAbsSetup::new(axis, AbsInfo::new(0, -max, max, 16, 0, resolution)))?;
+    }
+    b.build()
+}
+
+fn motion_events(s: &StreamState, since_start: Duration) -> Vec<InputEvent> {
+    let gyro = s.gyro.map(|v| (v as f64 * GYRO_RESOLUTION as f64 / GYRO_LSB_PER_DPS) as i32);
+    let values = s.accel.iter().map(|v| *v as i32).chain(gyro);
+    let mut ev: Vec<InputEvent> =
+        MOTION_AXES.iter().zip(values).map(|(a, v)| InputEvent::new(EventType::ABSOLUTE.0, a.0, v)).collect();
+    let micros = since_start.as_micros() as u32 as i32; // wraps, like the kernel's
+    ev.push(InputEvent::new(EventType::MISC.0, MiscCode::MSC_TIMESTAMP.0, micros));
+    ev
 }
 
 /// (bit in InputState::buttons, key)
@@ -67,7 +118,8 @@ fn extra_keys(e: &ExtraState, guide: bool, share: bool) -> [(KeyCode, bool); 7] 
 
 fn key_states(p: &Pad) -> Vec<(KeyCode, bool)> {
     let mut v: Vec<(KeyCode, bool)> = BUTTONS.iter().map(|(bit, k)| (*k, p.input.buttons & (1 << bit) != 0)).collect();
-    v.extend(extra_keys(&p.extra, p.input.guide || p.extra.guide, p.input.share || p.extra.share));
+    let e = &p.stream.extra;
+    v.extend(extra_keys(e, p.input.guide || e.guide, p.input.share || e.share));
     v
 }
 
@@ -120,20 +172,18 @@ fn motor(v: u16) -> u8 {
 }
 
 /// Runs until SIGINT/SIGTERM, `seconds` have passed (0 = no limit) or the controller is gone.
-/// With `log`, prints every key change and a line per second with the report counts.
-pub fn run(ctl: &mut Controller, seconds: u64, log: bool) -> Result<(), String> {
-    run_until(ctl, seconds, log, &mut || false)
+pub fn run(ctl: &mut Controller, seconds: u64, o: Options) -> Result<(), String> {
+    run_until(ctl, seconds, o, &mut || false)
 }
 
 /// Like `run`, and also ends as soon as `stop` returns true (asked about ten times a second).
-pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn FnMut() -> bool) -> Result<(), String> {
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
-    }
+pub fn run_until(ctl: &mut Controller, seconds: u64, o: Options, stop: &mut dyn FnMut() -> bool) -> Result<(), String> {
+    let log = o.log;
+    catch_signals();
     let id = ctl.info().identity.clone();
     let mut dev = build_device(id.vid, id.pid, 0x0001)
         .map_err(|e| format!("cannot create the virtual gamepad (/dev/uinput: {e})"))?;
+    // SAFETY: plain fcntl on a descriptor that `dev` keeps open.
     unsafe {
         let fd = dev.as_raw_fd();
         libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
@@ -141,6 +191,13 @@ pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn F
     if let Ok(mut nodes) = dev.enumerate_dev_nodes_blocking() {
         if let Some(Ok(node)) = nodes.next() {
             eprintln!("virtual gamepad: {}", node.display());
+        }
+    }
+    let mut motion = None;
+    if o.motion {
+        match build_motion_device(id.vid, id.pid, 0x0001) {
+            Ok(d) => motion = Some(d),
+            Err(e) => eprintln!("no motion sensor device: {e}"),
         }
     }
 
@@ -158,9 +215,8 @@ pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn F
         } else if f.id == gip::GUIDE_KEY && !f.payload.is_empty() {
             p.input.guide = f.payload[0] != 0;
         } else if f.id == gip::VENDOR_REPLY {
-            if let Some(e) = parse_stream_report(&f.payload) {
-                p.extra = e;
-                p.seen_stream = true;
+            if let Some(s) = parse_stream_report(&f.payload) {
+                p.stream = s;
                 cn.lock().unwrap().1 += 1;
             }
         }
@@ -176,8 +232,9 @@ pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn F
     let start = Instant::now();
     let mut next_report = start + Duration::from_secs(1);
     let mut last_stop_check = start;
+    let (mut stream_reports, mut last_count) = (0u64, 0u64);
     eprintln!("bridge running; Ctrl+C stops it and gives the controller back to the kernel driver");
-    while !STOP.load(Ordering::SeqCst) {
+    while !stopped() {
         if seconds > 0 && start.elapsed() >= Duration::from_secs(seconds) {
             break;
         }
@@ -189,6 +246,14 @@ pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn F
         }
         ctl.pump(4).map_err(|e| e.to_string())?;
         let now = *state.lock().unwrap();
+        let count = counts.lock().unwrap().1;
+        if count != last_count {
+            stream_reports += count.saturating_sub(last_count);
+            last_count = count;
+            if let Some(m) = motion.as_mut() {
+                m.emit(&motion_events(&now.stream, start.elapsed())).map_err(|e| format!("uinput: {e}"))?;
+            }
+        }
         if now != last {
             let mut ev: Vec<InputEvent> = Vec::new();
             let keys = key_states(&now);
@@ -258,11 +323,12 @@ pub fn run_until(ctl: &mut Controller, seconds: u64, log: bool, stop: &mut dyn F
             let mut c = counts.lock().unwrap();
             eprintln!("input reports {} /s, stream reports {} /s", c.0, c.1);
             *c = (0, 0);
+            last_count = 0;
         }
     }
     let _ = ctl.rumble(0, 0, 0, 0, 0);
     // The standard input report only arrives when something changes, the stream runs all the time.
-    if !state.lock().unwrap().seen_stream {
+    if stream_reports == 0 {
         return Err("bridge ended without a single stream report from the controller".into());
     }
     Ok(())

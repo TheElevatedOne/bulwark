@@ -126,7 +126,11 @@ pub fn map_target_index(id: &str) -> Option<usize> {
 }
 
 pub fn key_label(id: &str) -> String {
-    map_target_index(id).map(|i| MAP_TARGETS[i].label.to_string()).unwrap_or_else(|| id.to_string())
+    match (map_target_index(id), id.strip_prefix('?')) {
+        (Some(i), _) => MAP_TARGETS[i].label.to_string(),
+        (None, Some(code)) => format!("Special function {code}"),
+        _ => id.to_string(),
+    }
 }
 
 /// Byte codes found in Nexus-written profiles and on hardware.
@@ -172,7 +176,16 @@ pub fn device_target_code(id: &str) -> Option<u8> {
     if let Some(&(_, code)) = TARGET_CODES.iter().find(|(n, _)| *n == id) {
         return Some(code);
     }
+    if let Some(raw) = id.strip_prefix('?') {
+        return raw.parse().ok().filter(|c| *c != 0); // a code without a name, see `target_name`
+    }
     KEY_ENUM.iter().position(|n| *n == id).map(|i| (KEY_BASE + i) as u8)
+}
+
+/// Name for a stored target code. Codes that Nexus' lists do not have become "?196" and are written back
+/// unchanged; 190..196 were seen on a real controller (mapped on the pad itself, meaning unknown).
+pub fn target_name(code: u8) -> String {
+    device_target_id(code).map_or_else(|| format!("?{code}"), String::from)
 }
 
 /// Inverse of `device_target_code`; `None` for an unknown code.
@@ -197,8 +210,6 @@ pub const REPORT_RATE_NAMES: &[&str] = &["250 Hz", "500 Hz", "1000 Hz"];
 pub const STICK_RESOLUTION_NAMES: &[&str] = &["8 bit", "9 bit", "10 bit", "11 bit", "12 bit"];
 /// Sticks.*.advanceMap.outputType (1..4 labelled in Nexus, capture 2026-12-17)
 pub const STICK_OUTPUT_NAMES: &[&str] = &["None", "Left stick", "Right stick", "Direction buttons", "Mouse"];
-/// mappingType
-pub const MOTION_MODE_NAMES: &[&str] = &["Aim (re-centres)", "Tilt (no re-centre)"];
 pub const MOTION_ORIENTATION_NAMES: &[&str] = &["Yaw", "Roll", "Yaw + roll"];
 pub const MOTION_ACTIVATE_NAMES: &[&str] = &["Off", "Hold to turn on", "Press to toggle", "Always on"];
 /// index 0 = none, 1..4
@@ -208,12 +219,12 @@ pub const MOTOR_LEVEL_NAMES: &[&str] = &["Off", "1", "2", "3", "4"];
 
 pub fn usb_mode_name(mode: u8) -> &'static str {
     match mode {
-        0x04 => "Xbox (GIP)",
+        0x00 => "automatic",
+        0x04 => "app mode (GIP)",
         0x05 => "Android",
-        0x06 => "XInput (standard)",
+        0x06 => "standard (XInput)",
         0x07 => "Steam",
-        0x08 => "XInputHID (advanced)",
-        0xFF => "unknown",
-        _ => "?",
+        0x08 => "advanced (HID)",
+        _ => "unknown",
     }
 }

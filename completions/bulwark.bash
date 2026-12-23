@@ -4,10 +4,10 @@ _bulwark() {
     _init_completion || return
     case $prev in
         --sim-pid) return ;;
-        --page) COMPREPLY=($(compgen -W "overview buttons sticks motion triggers vibration test" -- "$cur")); return ;;
+        --page) COMPREPLY=($(compgen -W "home buttons sticks triggers motion vibration dock controller test" -- "$cur")); return ;;
         --screenshot|--render-art) _filedir png; return ;;
     esac
-    COMPREPLY=($(compgen -W "--dry-run --sim-pid --read-only --allow-writes --unverified-layout --page --screenshot
-        --render-art --self-test -h --help -V --version" -- "$cur"))
+    COMPREPLY=($(compgen -W "--dry-run --sim-pid --read-only --unverified-layout --page --screenshot
+        --render-art --self-test --self-test-device -h --help -V --version" -- "$cur"))
 }
 complete -F _bulwark bulwark

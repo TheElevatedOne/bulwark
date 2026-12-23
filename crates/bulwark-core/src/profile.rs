@@ -1,8 +1,8 @@
 //! Profile model: the same JSON shape Nexus uses (REBUILD.md §6), so exports stay compatible.
 
 use crate::devices::Product;
-use crate::jsonx::{as_int, dump, iv, Json, JsonExt};
-use crate::names::{map_target_index, profile_keys};
+use crate::jsonx::{as_int, dump, iv, json_eq, Json, JsonExt};
+use crate::names::{device_target_code, map_target_index, profile_keys};
 use serde_json::json;
 
 /// Profile slots on the controller. Slot 5 is the Shift layer.
@@ -243,7 +243,7 @@ pub fn normalize_profile(p: &mut Json, product: Product) -> Vec<String> {
             let max_targets = if product == Product::G7Pro { 1 } else { 3 };
             let mut clean = Vec::new();
             for m in maps.as_array().cloned().unwrap_or_default() {
-                let ok = m.as_str().is_some_and(|s| map_target_index(s).is_some());
+                let ok = m.as_str().is_some_and(|s| !s.is_empty() && device_target_code(s).is_some());
                 if ok && clean.len() < max_targets {
                     clean.push(m);
                 } else {
@@ -288,6 +288,7 @@ pub fn normalize_profile(p: &mut Json, product: Product) -> Vec<String> {
         normalize_curve(m.at("curve"), &format!("{w}.curve"), &mut n);
         normalize_advance_map(m.at("advanceMap"), 4, &format!("{w}.advanceMap"), &mut n);
         to_bool(m.at("advanceMap").at("reverseHorizontal_Yaw"));
+        to_bool(m.at("advanceMap").at("reverseVertical"));
         if act > 0 {
             active += 1;
             if active > 1 {
@@ -296,7 +297,38 @@ pub fn normalize_profile(p: &mut Json, product: Product) -> Vec<String> {
             }
         }
     }
+    if product == Product::G7Pro {
+        drop_unstored(p, &def, &mut n);
+    }
     n
+}
+
+/// Fields of Nexus' JSON that the G7 Pro has no memory for (its parser never sets them). Imports from other
+/// controllers can carry them; they go back to the default, so they never look like a change waiting to be written.
+const NOT_STORED: &[&[&str]] = &[
+    &["BasicInfo", "extend", "autoSleep"],
+    &["BasicInfo", "extend", "animationIndex"],
+    &["Motion", "Aim", "mappingType"],
+    &["Motion", "Tilt", "mappingType"],
+    &["Motion", "Aim", "outputTriggerRange"],
+    &["Motion", "Tilt", "outputTriggerRange"],
+    &["Motion", "Aim", "advanceMap", "stickSensitivity"],
+    &["Motion", "Tilt", "advanceMap", "stickSensitivity"],
+    &["Sticks", "Left", "advanceMap", "stickSensitivity"],
+    &["Sticks", "Right", "advanceMap", "stickSensitivity"],
+    &["Sticks", "Left", "advanceMap", "reverseHorizontal_Yaw"],
+    &["Sticks", "Right", "advanceMap", "reverseHorizontal_Yaw"],
+];
+
+fn drop_unstored(p: &mut Json, def: &Json, n: &mut Vec<String>) {
+    for path in NOT_STORED {
+        let want = path.iter().fold(def, |v, k| &v[*k]);
+        let v = path.iter().fold(&mut *p, |v, k| v.at(k));
+        if !v.is_null() && !json_eq(v, want) {
+            n.push(format!("{}: ignored, the G7 Pro does not store it", path.join(".")));
+        }
+        *v = want.clone();
+    }
 }
 
 /// Accepts a bare profile or Nexus' export wrapper ({"ExportType":..,"Profile":{..}}).

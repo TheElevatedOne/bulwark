@@ -14,6 +14,8 @@ pub enum Error {
     Transport(String),
     /// Refused: read-only mode, or a write the codec cannot do exactly. Callers can tell it apart from I/O errors.
     Refused(String),
+    /// A command got no answer, or only "busy". A change may have been carried out all the same.
+    NoReply(String),
 }
 
 impl Error {
@@ -28,7 +30,7 @@ impl Error {
     }
     pub fn message(&self) -> &str {
         match self {
-            Error::Transport(s) | Error::Refused(s) => s,
+            Error::Transport(s) | Error::Refused(s) | Error::NoReply(s) => s,
         }
     }
 }
@@ -53,7 +55,7 @@ pub struct DeviceIdentity {
     pub bus_path: String,
 }
 
-pub trait Transport {
+pub trait Transport: Send {
     fn send(&mut self, frame: &Frame) -> Result<()>;
     /// Waits up to `timeout_ms` for one frame. `None` on timeout.
     fn receive(&mut self, timeout_ms: i32) -> Result<Option<Frame>>;
@@ -64,6 +66,13 @@ pub trait Transport {
     }
     fn read_only(&self) -> bool {
         false
+    }
+    /// Ends the app session and starts a new one with the same controller (firmware 2.5.5 takes one change per
+    /// session, see `Controller::renew_session`). Takes several seconds over USB.
+    fn renew(&mut self) -> Result<()>;
+    /// Ends the session for good and leaves the controller in the USB mode it was found in.
+    fn close(&mut self) -> Result<()> {
+        Ok(())
     }
     /// The simulator behind this transport, for tests and the GUI's dry-run mode.
     fn as_sim(&self) -> Option<&SimulatedTransport> {
@@ -86,7 +95,10 @@ pub fn is_query_command(f: &Frame) -> bool {
         return false;
     }
     // F2 starts/keeps the E0 data stream; changes no setting
-    matches!(f.payload[0], cmd::READ_RANGE | cmd::VERSION | cmd::READ_PROFILE_INDEX | cmd::STREAM_START)
+    matches!(
+        f.payload[0],
+        cmd::READ_RANGE | cmd::VERSION | cmd::READ_PROFILE_INDEX | cmd::STREAM_START | cmd::USB_MODE
+    )
 }
 
 pub struct ReadOnlyTransport {
@@ -120,6 +132,12 @@ impl Transport for ReadOnlyTransport {
     }
     fn read_only(&self) -> bool {
         true
+    }
+    fn renew(&mut self) -> Result<()> {
+        self.inner.renew()
+    }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
     }
     fn as_sim(&self) -> Option<&SimulatedTransport> {
         self.inner.as_sim()

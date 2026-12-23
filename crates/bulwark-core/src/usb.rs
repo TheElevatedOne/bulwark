@@ -474,57 +474,89 @@ pub fn session_cooldown_remaining_ms() -> i64 {
     }
 }
 
-/// Failsafe after a config session: waits (up to `timeout_ms`) for the controller at bus path `path` to come back
-/// in XInput mode, knocks it into app mode again so xone keeps a working gamepad, and returns once it is back
-/// with the kernel driver bound and settled. Fails on timeout (e.g. it never left app mode, or was unplugged) or
-/// if the knock failed.
+/// Polls the bus until the controller at `path` satisfies `ok`.
+fn wait_for(path: &str, timeout: Duration, ok: impl Fn(&UsbCandidate) -> bool) -> Option<UsbCandidate> {
+    let end = Instant::now() + timeout;
+    loop {
+        if let Some(c) = scan_quiet().into_iter().find(|c| c.path == path && ok(c)) {
+            return Some(c);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+enum Left {
+    /// Back in a mode from which it can be knocked, and settled.
+    Knockable(UsbCandidate),
+    /// Still the same app-mode device long after the session: app mode is its stored mode.
+    Stayed(UsbCandidate),
+    Gone,
+}
+
+/// After a session: waits for the controller to leave app mode (`address` = its USB address during the session).
+fn wait_left_app_mode(path: &str, mut address: Option<u8>, timeout: Duration) -> Left {
+    let start = Instant::now();
+    let mut last_seen = start;
+    while start.elapsed() < timeout {
+        let now = scan_quiet().into_iter().find(|c| c.path == path);
+        if now.is_some() {
+            last_seen = Instant::now();
+        } else if last_seen.elapsed() > Duration::from_secs(4) {
+            return Left::Gone; // unplugged: changing modes takes it off the bus for about a second only
+        }
+        if let (Some(addr), true) = (address, start.elapsed() > Duration::from_millis(5000)) {
+            // Whether it drops at all depends on its stored start-up mode (hardware, 2026-11-20, 17:43).
+            match now {
+                Some(c) if c.mode == UsbMode::Gip && c.address == addr => return Left::Stayed(c),
+                _ => address = None, // it moved after all; keep watching
+            }
+            continue;
+        }
+        if let Some(c) = now.filter(|c| c.mode.can_knock()) {
+            std::thread::sleep(Duration::from_millis(KNOCK_SETTLE_MS));
+            if scan_quiet().iter().any(|a| a.path == path && a.mode == c.mode && a.address == c.address) {
+                return Left::Knockable(c);
+            }
+            continue; // it moved again; look at the bus once more
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Left::Gone
+}
+
+/// Knocks a controller into app mode (never twice) and waits until it is back with the kernel driver bound and
+/// done with its GIP start-up (identify, power-on), so the next session finds a settled controller.
+fn enter_app_mode(which: &UsbCandidate, timeout: Duration) -> std::result::Result<UsbCandidate, String> {
+    switch_to_app_mode(which)?;
+    let ready = |c: &UsbCandidate| {
+        c.mode == UsbMode::Gip && (c.via_dongle() || c.kernel_driver_note == "kernel driver attached")
+    };
+    let c = wait_for(&which.path, timeout, ready).or_else(|| {
+        // No kernel driver for app mode on this system: it is there all the same.
+        scan_quiet().into_iter().find(|c| c.path == which.path && c.mode == UsbMode::Gip)
+    });
+    let c = c.ok_or_else(|| format!("knock sent, but the controller did not come back in app mode at {}", which.path))?;
+    std::thread::sleep(Duration::from_millis(1500));
+    Ok(c)
+}
+
+/// Failsafe after a config session: waits (up to `timeout_ms`) for the controller at bus path `path` to leave app
+/// mode and knocks it into app mode again, so xone keeps a working gamepad. Fails on timeout (e.g. it was
+/// unplugged) or if the knock failed.
 pub fn restore_app_mode(path: &str, timeout_ms: u64) -> std::result::Result<(), String> {
     if port_claimed(path) {
         return finish_dongle_session(path, timeout_ms);
     }
-    let start = Instant::now();
-    let end = start + Duration::from_millis(timeout_ms);
-    // Whether the controller drops at all depends on its stored start-up mode: after a reset (hardware, 17:43) it
-    // starts in app mode and stays there after a session. If it is still the same app-mode device ~5 s after the
-    // session, there is nothing to restore.
-    let mut start_address =
-        scan_quiet().iter().find(|c| c.path == path && c.mode == UsbMode::Gip).map(|c| c.address);
-    while Instant::now() < end {
-        if let Some(addr) = start_address {
-            if start.elapsed() > Duration::from_millis(5000) {
-                if scan_quiet().iter().any(|c| c.path == path && c.mode == UsbMode::Gip && c.address == addr) {
-                    return Ok(());
-                }
-                start_address = None; // it moved after all; keep watching for XInput mode
-            }
-        }
-        if let Some(c) = scan_quiet().into_iter().find(|c| c.path == path && c.mode.can_knock()) {
-            // Only knock once the XInput device has been on the bus, unchanged, for 1.5 s. Knocking ~0.5 s
-            // after it appeared (hardware, 17:36:16) made the controller cycle 100A -> 109B -> failed xone
-            // probe -> 1022 HID mode, which needs a replug. The knock is never retried.
-            std::thread::sleep(Duration::from_millis(1500));
-            let stable = scan_quiet().iter().any(|a| a.path == path && a.mode == c.mode && a.address == c.address);
-            if !stable {
-                continue; // it moved again; look at the bus once more
-            }
-            switch_to_app_mode(&c)?;
-            // Wait until it is back in app mode with the kernel driver bound, then give xone time to finish
-            // its GIP start-up (identify, power-on) so the next session finds a settled controller.
-            while Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(200));
-                if scan_quiet()
-                    .iter()
-                    .any(|g| g.path == path && g.mode == UsbMode::Gip && (g.via_dongle() || g.kernel_driver_note == "kernel driver attached"))
-                {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    return Ok(());
-                }
-            }
-            return Err(format!("knock sent, but the controller did not come back in app mode at {path}"));
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    let timeout = Duration::from_millis(timeout_ms);
+    let address = scan_quiet().iter().find(|c| c.path == path && c.mode == UsbMode::Gip).map(|c| c.address);
+    match wait_left_app_mode(path, address, timeout) {
+        Left::Stayed(_) => Ok(()),
+        Left::Knockable(c) => enter_app_mode(&c, timeout).map(|_| ()),
+        Left::Gone => Err(format!("the controller did not return in XInput or advanced mode at {path}")),
     }
-    Err(format!("the controller did not return in XInput or advanced mode at {path}"))
 }
 
 /// After a session over the dongle: waits until the dongle has left app mode (the pad drops out ~2 s after the
@@ -777,21 +809,68 @@ fn app_mode_in_use(c: &UsbCandidate) -> std::result::Result<bool, String> {
     }
 }
 
-pub struct UsbTransport {
+/// The claimed GIP interface. Dropping it releases the interface and re-attaches the kernel driver. Seen on Linux
+/// (2026-11-20): xone resets the device when it re-attaches, and the controller then leaves app mode at once.
+struct UsbLink {
     handle: DeviceHandle<Context>,
     iface: u8,
     ep_in: u8,
     ep_out: u8,
     reattach: bool,
-    id: DeviceIdentity,
+    address: u8,
 }
 
+impl Drop for UsbLink {
+    fn drop(&mut self) {
+        let _ = self.handle.release_interface(self.iface);
+        if self.reattach {
+            let _ = self.handle.attach_kernel_driver(self.iface);
+        }
+    }
+}
+
+/// One controller, from the first claim until `close()`. `renew()` replaces the link underneath.
+pub struct UsbTransport {
+    link: Option<UsbLink>,
+    id: DeviceIdentity,
+    /// USB mode before Bulwark touched the controller; `close()` leaves it in this mode.
+    found: UsbMode,
+    dongle: bool,
+    /// A GameSir command was sent on this link, so the controller will leave app mode when it ends.
+    used: bool,
+}
+
+/// How long the controller must stay on the bus unchanged before it is knocked. ~0.5 s was too early on firmware
+/// 2.5.1 (hardware, 17:36:16): it cycled 100A -> 109B -> failed xone probe -> 1022 HID mode and needed a replug.
+const KNOCK_SETTLE_MS: u64 = 1500;
+
 impl UsbTransport {
-    /// Opens the device, detaches the kernel driver (xone_wired / xpad) from the GIP interface and
-    /// claims it. Dropping it releases it and re-attaches the kernel driver. Seen on Linux (2026-11-20):
-    /// xone resets the device when it re-attaches, and the controller then falls back to XInput mode.
-    /// If no kernel driver was bound, the controller is powered on (GIP 0x05).
+    /// Takes a controller that is in app mode: detaches the kernel driver (xone_wired / xpad) from the GIP
+    /// interface and claims it. If no kernel driver was bound, the controller is powered on (GIP 0x05).
     pub fn open(which: &UsbCandidate) -> Result<Self> {
+        let mut t = UsbTransport {
+            link: None,
+            id: DeviceIdentity::default(),
+            found: UsbMode::Gip,
+            dongle: which.via_dongle(),
+            used: false,
+        };
+        t.connect(which)?;
+        Ok(t)
+    }
+
+    /// Like `open()`, and switches a controller in XInput or advanced mode to app mode first.
+    pub fn open_any(which: &UsbCandidate) -> Result<Self> {
+        if which.mode == UsbMode::Gip {
+            return Self::open(which);
+        }
+        let app = enter_app_mode(which, Duration::from_secs(12)).map_err(Error::transport)?;
+        let mut t = Self::open(&app)?;
+        t.found = which.mode;
+        Ok(t)
+    }
+
+    fn connect(&mut self, which: &UsbCandidate) -> Result<()> {
         let ctx = Context::new().map_err(|e| usb_err("libusb init", e))?;
         let dev = find_device(&ctx, which.bus, which.address)
             .ok_or_else(|| Error::transport(format!("device {} is gone", which.path)))?;
@@ -806,7 +885,7 @@ impl UsbTransport {
         })?;
         let dd = dev.device_descriptor().map_err(|e| usb_err("device descriptor", e))?;
         let serial = handle.read_serial_number_string_ascii(&dd).unwrap_or_default();
-        let id = DeviceIdentity {
+        self.id = DeviceIdentity {
             vid: dd.vendor_id(),
             pid: dd.product_id(),
             bcd_device: bcd(dd.device_version()),
@@ -833,30 +912,63 @@ impl UsbTransport {
             }
             return Err(usb_err("claim interface", e));
         }
-        let mut t = UsbTransport { handle, iface, ep_in, ep_out, reattach: had_driver, id };
+        self.link = Some(UsbLink { handle, iface, ep_in, ep_out, reattach: had_driver, address: which.address });
+        self.used = false;
         if !had_driver {
             // Nobody initialised the controller; switch it on like xpad does.
-            t.send(&gip::make_power_on(1))?;
+            self.send(&gip::make_power_on(1))?;
         }
-        Ok(t)
+        Ok(())
     }
-}
 
-impl Drop for UsbTransport {
-    fn drop(&mut self) {
-        let _ = self.handle.release_interface(self.iface);
-        if self.reattach {
-            let _ = self.handle.attach_kernel_driver(self.iface);
-        }
+    fn link(&self) -> Result<&UsbLink> {
+        self.link.as_ref().ok_or_else(|| Error::transport("the session with the controller has ended"))
     }
 }
 
 impl Transport for UsbTransport {
+    fn renew(&mut self) -> Result<()> {
+        let path = self.id.bus_path.clone();
+        let old = self.link.take().map(|l| l.address); // dropped here: xone takes over and the app mode ends
+        let next = if self.dongle {
+            // The dongle stays in app mode; the pad ends the session ~2 s after the last keep-alive.
+            std::thread::sleep(Duration::from_millis(2500));
+            wait_for(&path, Duration::from_secs(5), |c| c.mode == UsbMode::Gip)
+        } else {
+            match wait_left_app_mode(&path, old, Duration::from_secs(12)) {
+                Left::Stayed(c) => Some(c),
+                Left::Knockable(c) => Some(enter_app_mode(&c, Duration::from_secs(12)).map_err(Error::transport)?),
+                Left::Gone => None,
+            }
+        };
+        let next = next.ok_or_else(|| Error::transport(format!("the controller did not come back at {path}")))?;
+        self.connect(&next)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if self.link.take().is_none() || !self.used {
+            return Ok(());
+        }
+        self.used = false;
+        let r = if self.found == UsbMode::Gip || self.dongle {
+            restore_app_mode(&self.id.bus_path, if self.dongle { 20000 } else { 12000 })
+        } else {
+            // It goes back to its own mode by itself; wait for that, so the next command finds it settled.
+            wait_for(&self.id.bus_path, Duration::from_secs(8), |c| c.mode != UsbMode::Gip)
+                .map(|_| ())
+                .ok_or_else(|| format!("the controller at {} is still in app mode", self.id.bus_path))
+        };
+        mark_session_ended();
+        r.map_err(Error::transport)
+    }
+
     fn send(&mut self, frame: &Frame) -> Result<()> {
         let bytes = gip::encode(frame);
-        let done = self
+        self.used |= frame.id == gip::VENDOR;
+        let l = self.link()?;
+        let done = l
             .handle
-            .write_interrupt(self.ep_out, &bytes, Duration::from_millis(500))
+            .write_interrupt(l.ep_out, &bytes, Duration::from_millis(500))
             .map_err(|e| usb_err("USB write", e))?;
         if done != bytes.len() {
             return Err(Error::transport("USB write: short transfer"));
@@ -866,7 +978,8 @@ impl Transport for UsbTransport {
 
     fn receive(&mut self, timeout_ms: i32) -> Result<Option<Frame>> {
         let mut buf = [0u8; 64];
-        match self.handle.read_interrupt(self.ep_in, &mut buf, Duration::from_millis(timeout_ms.max(1) as u64)) {
+        let l = self.link()?;
+        match l.handle.read_interrupt(l.ep_in, &mut buf, Duration::from_millis(timeout_ms.max(1) as u64)) {
             Ok(n) => Ok(gip::decode(&buf[..n])),
             Err(rusb::Error::Timeout) => Ok(None),
             Err(e) => Err(usb_err("USB read", e)),
@@ -878,6 +991,6 @@ impl Transport for UsbTransport {
     }
 
     fn describe(&self) -> String {
-        format!("USB {:04x}:{:04x} at {}, interface {}", self.id.vid, self.id.pid, self.id.bus_path, self.iface)
+        format!("USB {:04x}:{:04x} at {}", self.id.vid, self.id.pid, self.id.bus_path)
     }
 }

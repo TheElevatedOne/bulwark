@@ -25,6 +25,7 @@ struct Binding {
     kind: Kind,
     get: Option<Get>,
     sensitive: Option<Pred>,
+    visible: Option<Pred>,
 }
 
 /// Widgets whose integer value mirrors something in the model. `refresh()` re-reads every bound value; a value
@@ -48,7 +49,7 @@ impl Binder {
     }
 
     fn add(&self, widget: gtk::Widget, kind: Kind, get: Option<Get>) {
-        self.list.borrow_mut().push(Binding { widget, kind, get, sensitive: None });
+        self.list.borrow_mut().push(Binding { widget, kind, get, sensitive: None, visible: None });
     }
 
     /// Re-reads every bound value from the model and re-evaluates sensitivity.
@@ -75,19 +76,31 @@ impl Binder {
             if let Some(p) = &b.sensitive {
                 b.widget.set_sensitive(p(app));
             }
+            if let Some(p) = &b.visible {
+                b.widget.set_visible(p(app));
+            }
         }
         self.updating.set(was);
     }
 
     /// Extra hook for sensitivity, evaluated on every refresh.
     pub fn set_sensitive(&self, w: &impl IsA<gtk::Widget>, pred: Pred) {
-        let w = w.as_ref();
+        self.with(w.as_ref(), |b| b.sensitive = Some(pred));
+    }
+
+    /// The same for visibility, for settings that only matter with a certain choice elsewhere.
+    pub fn set_visible(&self, w: &impl IsA<gtk::Widget>, pred: Pred) {
+        self.with(w.as_ref(), |b| b.visible = Some(pred));
+    }
+
+    fn with(&self, w: &gtk::Widget, change: impl FnOnce(&mut Binding)) {
         let mut list = self.list.borrow_mut();
         if let Some(b) = list.iter_mut().find(|b| &b.widget == w) {
-            b.sensitive = Some(pred);
-            return;
+            return change(b);
         }
-        list.push(Binding { widget: w.clone(), kind: Kind::Plain, get: None, sensitive: Some(pred) });
+        let mut b = Binding { widget: w.clone(), kind: Kind::Plain, get: None, sensitive: None, visible: None };
+        change(&mut b);
+        list.push(b);
     }
 
     /// A custom-drawn widget that reads the model itself: redrawn on every refresh().
@@ -99,7 +112,7 @@ impl Binder {
 
 fn changed_from(app: &Rc<App>, set: &Set, value: i64) {
     if app.binder.updating() {
-        return;
+        return; // set by refresh(), not by the user
     }
     set(app, value);
     app.model_changed();
@@ -111,7 +124,7 @@ pub fn scale(app: &Rc<App>, min: i64, max: i64, get: Get, set: Set) -> gtk::Scal
     s.set_draw_value(true);
     s.set_value_pos(gtk::PositionType::Right);
     s.set_hexpand(true);
-    s.set_size_request(220, -1);
+    s.set_size_request(180, -1);
     let weak = Rc::downgrade(app);
     s.connect_value_changed(move |r| {
         if let Some(app) = weak.upgrade() {
@@ -164,12 +177,12 @@ pub fn dropdown(app: &Rc<App>, labels: &[String], get: Get, set: Set, searchable
 
 /// A row of grouped toggle buttons (one per label), for short choices.
 pub fn segmented(app: &Rc<App>, labels: &[String], get: Get, set: Set) -> gtk::Box {
-    let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    bx.add_css_class("bw-seg");
+    let bx = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bx.add_css_class("linked");
+    bx.set_valign(gtk::Align::Center);
     let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
     for (i, l) in labels.iter().enumerate() {
         let t = gtk::ToggleButton::with_label(l);
-        t.set_hexpand(true);
         if let Some(first) = buttons.first() {
             t.set_group(Some(first));
         }
@@ -405,14 +418,14 @@ pub fn curve_editor(app: &Rc<App>, owner: &str) -> gtk::DrawingArea {
 
 // ---- stick view ---------------------------------------------------------------------------------
 
-/// Stick position preview (-32768..32767), redrawn from `value`.
-pub fn stick_view(value: impl Fn() -> (i32, i32) + 'static) -> gtk::DrawingArea {
+/// Stick preview, both positions -1..1 with up positive: the ring is where the stick is, the dot what the
+/// controller sends.
+pub fn stick_view(value: impl Fn() -> ((f64, f64), (f64, f64)) + 'static) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
-    area.add_css_class("bw-stick");
-    area.set_content_width(150);
-    area.set_content_height(150);
+    area.set_content_width(170);
+    area.set_content_height(170);
     area.set_draw_func(move |a, cr, w, h| {
-        let v = value();
+        let (raw, sent) = value();
         let fg = a.color();
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
         let r = w.min(h) as f64 / 2.0 - 8.0;
@@ -426,10 +439,32 @@ pub fn stick_view(value: impl Fn() -> (i32, i32) + 'static) -> gtk::DrawingArea 
         let _ = cr.stroke();
         cr.arc(cx, cy, r, 0.0, 2.0 * PI);
         let _ = cr.stroke();
-        let x = cx + r * v.0 as f64 / 32768.0;
-        let y = cy - r * v.1 as f64 / 32768.0;
+        set_fg(cr, &fg, 0.6);
+        cr.set_line_width(2.0);
+        cr.arc(cx + r * raw.0, cy - r * raw.1, 9.0, 0.0, 2.0 * PI);
+        let _ = cr.stroke();
         set_fg(cr, &fg, 0.95);
-        cr.rectangle(x - 5.0, y - 5.0, 10.0, 10.0);
+        cr.arc(cx + r * sent.0, cy - r * sent.1, 5.0, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+    });
+    area
+}
+
+/// A bar that grows from the middle, for values -1..1.
+pub fn centre_bar(value: impl Fn() -> f64 + 'static) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.add_css_class("bw-accent");
+    area.set_hexpand(true);
+    area.set_content_height(10);
+    area.set_valign(gtk::Align::Center);
+    area.set_draw_func(move |a, cr, w, h| {
+        let v = value().clamp(-1.0, 1.0);
+        let (c, w, h) = (a.color(), w as f64, h as f64);
+        set_fg(cr, &c, 0.2);
+        cr.rectangle(0.0, h / 2.0 - 2.0, w, 4.0);
+        let _ = cr.fill();
+        set_fg(cr, &c, 1.0);
+        cr.rectangle(w / 2.0 + v.min(0.0) * w / 2.0, 0.0, v.abs() * w / 2.0 + 1.0, h);
         let _ = cr.fill();
     });
     area
@@ -438,7 +473,7 @@ pub fn stick_view(value: impl Fn() -> (i32, i32) + 'static) -> gtk::DrawingArea 
 // ---- range slider -------------------------------------------------------------------------------
 
 const RANGE_PAD_L: f64 = 8.0;
-const RANGE_PAD_R: f64 = 64.0;
+const RANGE_PAD_R: f64 = 78.0;
 
 fn range_x(min: i64, max: i64, v: i64, w: f64) -> f64 {
     RANGE_PAD_L + (w - RANGE_PAD_L - RANGE_PAD_R) * (v - min) as f64 / (max - min) as f64
@@ -478,12 +513,16 @@ pub fn range_slider(app: &Rc<App>, min: i64, max: i64, lo: &str, hi: &str) -> gt
             cr.rectangle(x0, y - 2.5, x1 - x0, 5.0);
             let _ = cr.fill();
             for x in [x0, x1] {
-                cr.rectangle(x - 6.0, y - 8.0, 12.0, 16.0);
-                let _ = cr.fill();
+                cr.new_sub_path();
+                cr.arc(x, y, 7.0, 0.0, 2.0 * PI);
+            }
+            let _ = cr.fill();
+            if let Some(p) = a.parent() {
+                set_fg(cr, &p.color(), 1.0);
             }
             let text = format!("{l} – {hv}");
             cr.select_font_face("sans-serif", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-            cr.set_font_size(12.0);
+            cr.set_font_size(13.0);
             if let Ok(e) = cr.text_extents(&text) {
                 cr.move_to(w - e.width() - e.x_bearing() - 2.0, y - e.height() / 2.0 - e.y_bearing());
                 let _ = cr.show_text(&text);
@@ -539,11 +578,9 @@ pub fn range_slider(app: &Rc<App>, min: i64, max: i64, lo: &str, hi: &str) -> gt
 
 // ---- glyphs and layout --------------------------------------------------------------------------
 
-/// Small original glyph for card titles: "vibration", "trigger", "stick", "motion", "controller", "buttons",
-/// "profile", "curve", "layout", "test".
+/// Small glyph for the sidebar, drawn in the text colour.
 pub fn glyph(name: &'static str) -> gtk::DrawingArea {
     let g = gtk::DrawingArea::new();
-    g.add_css_class("bw-glyph");
     g.set_content_width(16);
     g.set_content_height(16);
     g.set_valign(gtk::Align::Center);
@@ -602,6 +639,20 @@ pub fn glyph(name: &'static str) -> gtk::DrawingArea {
                 }
                 let _ = cr.fill();
             }
+            "home" => {
+                cr.move_to(1.5, 8.0);
+                cr.line_to(8.0, 2.0);
+                cr.line_to(14.5, 8.0);
+                let _ = cr.stroke();
+                cr.rectangle(4.0, 8.0, 8.0, 6.0);
+                let _ = cr.fill();
+            }
+            "dock" => {
+                cr.arc(8.0, 7.0, 4.0, PI, 2.0 * PI);
+                let _ = cr.fill();
+                cr.rectangle(2.0, 9.0, 12.0, 4.5);
+                let _ = cr.stroke();
+            }
             "profile" => {
                 cr.rectangle(3.0, 3.0, 10.0, 10.0);
                 let _ = cr.stroke();
@@ -632,70 +683,69 @@ pub fn glyph(name: &'static str) -> gtk::DrawingArea {
     g
 }
 
-/// A card with a title (and glyph). Returns the card and the box to append rows to.
-pub fn section(title: &str, glyph_name: Option<&'static str>) -> (gtk::Box, gtk::Box) {
-    let bx = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    bx.add_css_class("bw-section");
-    let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    head.add_css_class(if glyph_name.is_some() { "bw-section-head" } else { "bw-section-title" });
-    if let Some(g) = glyph_name {
-        head.append(&glyph(g));
-    }
+/// A titled list of settings. Returns the whole and the box to append rows to.
+pub fn section(title: &str) -> (gtk::Box, gtk::Box) {
+    let bx = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let t = gtk::Label::new(Some(title));
-    t.add_css_class("bw-section-label");
+    t.add_css_class("heading");
     t.set_xalign(0.0);
-    head.append(&t);
-    bx.append(&head);
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    body.add_css_class("bw-section-body");
+    bx.append(&t);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for c in ["view", "frame", "bw-list"] {
+        body.add_css_class(c);
+    }
     bx.append(&body);
     (bx, body)
 }
 
+/// One setting: its name with an optional explanation on the left, the control on the right.
 pub fn row(label: &str, control: Option<&gtk::Widget>, hint: Option<&str>) -> gtk::Box {
     let r = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    r.add_css_class("bw-row");
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_valign(gtk::Align::Center);
     let l = gtk::Label::new(Some(label));
     l.set_xalign(0.0);
-    l.set_size_request(170, -1);
-    r.append(&l);
+    text.append(&l);
+    let hint = hint.map(|h| {
+        let h = note(h);
+        h.add_css_class("bw-hint");
+        text.append(&h);
+        h
+    });
+    r.append(&text);
     if let Some(c) = control {
-        if !c.hexpands() {
-            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            r.append(&spacer);
+        if c.hexpands() {
+            // sliders: the same left edge for all of them, so the hint wraps
+            text.set_size_request(250, -1);
+            if let Some(h) = hint {
+                h.set_max_width_chars(30);
+            }
+        } else {
+            text.set_hexpand(true);
         }
+        c.set_valign(gtk::Align::Center);
         r.append(c);
-    }
-    if let Some(h) = hint {
-        r.set_tooltip_text(Some(h));
     }
     r
 }
 
-/// Dashboard rows: narrower label column and slider minimum, so three columns of cards fit a normal window.
+/// Rows in side-by-side columns: the name takes what it needs, without the common left edge.
 pub fn compact(r: gtk::Box) -> gtk::Box {
-    let mut c = r.first_child();
-    while let Some(w) = c {
-        if w.is::<gtk::Label>() {
-            w.set_size_request(96, -1);
-        }
-        if w.is::<gtk::Scale>() {
-            w.set_size_request(110, -1);
-        }
-        c = w.next_sibling();
+    if let Some(text) = r.first_child() {
+        text.set_size_request(-1, -1);
     }
     r
 }
 
 pub fn side_switcher(labels: &[&str], on_select: impl Fn(usize) + 'static) -> gtk::Box {
     let bx = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    bx.add_css_class("bw-tabs");
-    bx.set_halign(gtk::Align::Start);
+    bx.add_css_class("linked");
+    bx.set_halign(gtk::Align::Center);
     let on_select = Rc::new(on_select);
     let mut first: Option<gtk::ToggleButton> = None;
     for (i, l) in labels.iter().enumerate() {
         let b = gtk::ToggleButton::with_label(l);
+        b.set_size_request(140, -1);
         match &first {
             Some(f) => b.set_group(Some(f)),
             None => {
@@ -716,19 +766,10 @@ pub fn side_switcher(labels: &[&str], on_select: impl Fn(usize) + 'static) -> gt
 
 pub fn note(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
-    l.add_css_class("bw-note");
+    l.add_css_class("dim-label");
     l.set_wrap(true);
     l.set_xalign(0.0);
     l
-}
-
-/// Shows a control for a setting whose bytes on the controller are not known yet, but not editable, so the
-/// GUI never offers an edit that Apply would have to refuse (codec.rs).
-pub fn not_yet<W: IsA<gtk::Widget>>(w: W) -> W {
-    w.set_sensitive(false);
-    w.set_tooltip_text(Some("Not supported yet: where the controller stores this setting is not known."));
-    w.add_css_class("bw-notyet");
-    w
 }
 
 /// Owned label list for option tables.

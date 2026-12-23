@@ -5,13 +5,15 @@ use bulwark_core::devices::Product;
 use bulwark_core::gip::{self, Frame, Sequencer};
 use bulwark_core::hex::from_hex;
 use bulwark_core::jsonx::{dump, json_eq, Json, JsonExt};
+use bulwark_core::light::*;
 use bulwark_core::names::{device_target_code, device_target_id};
 use bulwark_core::profile::*;
 use bulwark_core::protocol::*;
+use bulwark_core::controller::plan_blocks;
 use bulwark_core::{open_simulated_controller, Error};
 use serde_json::json;
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 fn golden_path(name: &str) -> String {
     format!("{}/../../tests/golden/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -136,23 +138,16 @@ fn codec() {
     assert_json(&p, &default_profile(Product::G7Pro));
 
     // Nexus' own profile 3 (export JSON + the bytes Nexus wrote): encoding the JSON onto the factory image gives
-    // Nexus' bytes, except the unmapped first byte of the 22 button/trigger records (0x0A factory, 00 Nexus).
+    // Nexus' bytes, except the turbo value of the 22 button/trigger records (0x0A factory, 00 Nexus; turbo is off).
     let nexus_json = golden_json("profile3_nexus.json");
     let nexus_image = golden("profile3_nexus");
     let ours = encode_profile(&nexus_json, &factory);
-    let (mut differ, mut unmapped) = (0, 0);
-    for i in 0..PROFILE_BYTES {
-        if ours[i] == nexus_image[i] {
-            continue;
-        }
-        differ += 1;
-        let record0 = ((0x041..0x0CD).contains(&i) && (i - 0x041) % 7 == 0) || i == 0x0CD || i == 0x0E9;
-        if record0 && ours[i] == 0x0A && nexus_image[i] == 0x00 {
-            unmapped += 1;
-        }
-    }
-    // Nothing else differs: the gyro-orientation bytes (0x19E, 0x1C0) come out as Nexus writes them (02 = yaw).
-    assert_eq!((differ, unmapped), (22, 22));
+    let differ: Vec<usize> = (0..PROFILE_BYTES).filter(|i| ours[*i] != nexus_image[*i]).collect();
+    let mut turbo: Vec<usize> = (0..20).map(|i| 0x041 + 7 * i).collect();
+    turbo.extend([0x0CD, 0x0E9]);
+    assert_eq!(differ, turbo);
+    assert!(turbo.iter().all(|o| ours[*o] == 0x0A && nexus_image[*o] == 0x00));
+    // The gyro-orientation bytes (0x19E, 0x1C0) come out as Nexus writes them (02 = yaw).
     assert!(ours[0x19E] == 2 && ours[0x1C0] == 2);
 
     // A real image survives decode -> encode unchanged, and decodes to Nexus' JSON on every mapped field.
@@ -185,15 +180,20 @@ fn codec() {
     let out = encode_profile(&q, &factory);
     assert!(out[31] == b'n' && out[32] == 0x64);
 
-    // Writable: dead zones (with their curve table). Not writable: unmapped fields.
+    // Writable: dead zones (with their curve table), the A/B swap. Not writable: fields without a byte.
     let mut r = p.clone();
     *r.at("Sticks").at("Left").at("deadzone").at("beginDeadzone") = json!(28);
     *r.at("BasicInfo").at("extend").at("xinputAbxyChange") = json!(true);
     *r.at("KeyProfiles").at("CRO").at("key").at("mapKeys") = json!(["KB_A"]);
     *r.at("KeyProfiles").at("L2").at("hairTrigger").at("enabled") = json!(true);
-    let blocked = unwritable_changes(&p, &r);
-    assert_eq!(blocked, vec!["/BasicInfo/extend/xinputAbxyChange".to_string()]); // no byte known for it
+    assert!(unwritable_changes(&p, &r).is_empty());
+    let mut no_byte = r.clone();
+    *no_byte.at("BasicInfo").at("extend").at("autoSleep") = json!(99);
+    assert_eq!(unwritable_changes(&p, &no_byte), vec!["/BasicInfo/extend/autoSleep".to_string()]);
+    let notes = normalize_profile(&mut no_byte, Product::G7Pro); // an import must not get stuck on it
+    assert!(notes.iter().any(|n| n.contains("autoSleep")) && unwritable_changes(&p, &no_byte).is_empty());
     let dz = encode_profile(&r, &factory);
+    assert!(dz[0x02E] == 1 && dz[0x02F] == 0);
     assert!(dz[0x13F] == 28 && dz[0x148] == 0x00 && dz[0x14A] == 0x4E); // x = 255 (p - 28) / 72, clamped at 0
 
     // Capture 2026-11-21: key codes, trigger vibration, hair trigger and report rate.
@@ -227,17 +227,221 @@ fn codec() {
     assert!(unwritable_changes(&p, &tg).is_empty());
 }
 
+/// Changes one JSON value of the factory profile and returns the bytes that change, as (offset, value).
+fn effect_of(edit: impl Fn(&mut Json)) -> Vec<(usize, u8)> {
+    let base = golden("profile3_nexus");
+    let p = decode_profile(&base, Product::G7Pro).unwrap();
+    let mut q = p.clone();
+    edit(&mut q);
+    assert!(unwritable_changes(&p, &q).is_empty());
+    let out = encode_profile(&q, &base);
+    assert_json(&decode_profile(&out, Product::G7Pro).unwrap(), &q);
+    (0..PROFILE_BYTES).filter(|i| out[*i] != base[*i]).map(|i| (i, out[i])).collect()
+}
+
+#[test]
+fn codec_vendor_layout() {
+    // Key records, 7 bytes from 0x040: [turbo on][turbo value][mapped][t1][t2][t3][toggle]
+    let key = |b: &'static str, k: &'static str, v: Json| {
+        effect_of(move |p| *p.at("KeyProfiles").at(b).at("key").at(k) = v.clone())
+    };
+    assert_eq!(key("Up", "turbo", json!(12)), vec![(0x040, 1), (0x041, 12)]);
+    let three = key("CRO", "mapKeys", json!(["CIR", "SQU", "TRI"]));
+    assert_eq!(three, vec![(0x07A, 1), (0x07B, 10), (0x07C, 11), (0x07D, 12)]); // 01 is a flag, not the count
+    assert_eq!(key("FR2", "toggleOnPress", json!(true)), vec![(0x0CB, 1)]);
+    // L2 / R2 can be remapped like any button, inside their 28-byte blocks.
+    assert_eq!(key("L2", "mapKeys", json!(["CRO"]))[..], [(0x0D3, 1), (0x0D4, 9)][..]);
+    assert_eq!(key("R2", "turbo", json!(7)), vec![(0x0E8, 1), (0x0E9, 7)]);
+    assert_eq!(key("R2", "toggleOnPress", json!(true)), vec![(0x0F3, 1)]);
+
+    // BasicInfo.extend flags
+    for (name, at) in [("dpadDiagonalLockEnable", 0x02D), ("xinputAbxyChange", 0x02E), ("switchAbxyChange", 0x02F)] {
+        let on = move |p: &mut Json| *p.at("BasicInfo").at("extend").at(name) = json!(true);
+        assert_eq!(effect_of(on), vec![(at, 1)], "{name}");
+    }
+
+    // Direction targets: up, under, left, right, outline, after the overlap byte.
+    let wheel = |s: &'static str, side: &'static str| {
+        effect_of(move |p| {
+            let a = p.at(s).at(side).at("advanceMap");
+            for (dir, target) in [("up", "Up"), ("under", "Under"), ("left", "Left"), ("right", "Right"), ("outline", "L3")] {
+                *a.at("wheelMapping").at(dir) = json!(target);
+            }
+            *a.at("cross") = json!(33);
+        })
+    };
+    for (s, side, at) in [("Sticks", "Left", 0x156), ("Sticks", "Right", 0x176), ("Motion", "Aim", 0x1B8), ("Motion", "Tilt", 0x1DA)] {
+        assert_eq!(wheel(s, side), vec![(at, 33), (at + 1, 1), (at + 2, 2), (at + 3, 3), (at + 4, 4), (at + 5, 7)], "{s} {side}");
+    }
+    // All three gyro inversions on both sides
+    for (side, at) in [("Aim", 0x1B2), ("Tilt", 0x1D4)] {
+        for (i, k) in ["reverseHorizontal", "reverseVertical", "reverseHorizontal_Yaw"].iter().enumerate() {
+            let on = move |p: &mut Json| *p.at("Motion").at(side).at("advanceMap").at(k) = json!(true);
+            assert_eq!(effect_of(on), vec![(at + i, 1)], "{side} {k}");
+        }
+    }
+}
+
+#[test]
+fn light() {
+    let mut image = vec![0u8; LIGHT_BYTES];
+    // Every byte that has a meaning gets its own value; the five reserved ones at the end stay 0.
+    for (i, b) in image[..0x1FA].iter_mut().enumerate() {
+        *b = (i * 7 % 251) as u8;
+    }
+    for (at, v) in [(0, 2), (0x1F1, 1), (0x1F6, 1), (0x1F7, 10), (0x1F8, 0), (0x1F9, 25)] {
+        image[at] = v;
+    }
+    for e in 0..EFFECTS {
+        image[1 + 124 * e + 2] = 5 + e as u8; // 20 - speed
+        image[1 + 124 * e + 3] = 60 + e as u8; // brightness
+    }
+    let j = decode_light(&image).unwrap();
+    assert_eq!((&j["active"], &j["effects"][1]["speed"]), (&json!(2), &json!(14)));
+    assert_eq!(j["effects"][0]["frames"].as_array().unwrap().len(), 8);
+    assert_eq!(encode_light(&j, &vec![0; LIGHT_BYTES]).unwrap(), image); // nothing is lost
+    assert_eq!(encode_light(&json!({}), &image).unwrap(), image); // missing fields keep their bytes
+    let red = json!({"effects": [{"frames": [["#FF0000", "#00FF00", "#0000FF", "#010203", "#000000"]]}]});
+    let out = encode_light(&red, &image).unwrap();
+    assert_eq!(&out[5..20], &[255, 0, 0, 0, 255, 0, 0, 0, 255, 1, 2, 3, 0, 0, 0]);
+    assert!(encode_light(&json!({"effects": [{"brightness": 101}]}), &image).is_err());
+    assert!(encode_light(&json!({"led": {"color": "red"}}), &image).is_err());
+    let d = Dock::read(&image).unwrap();
+    assert_eq!(d, Dock { auto_on_off: true, sleep_minutes: 10, led: false, brightness: 25 });
+}
+
+#[test]
+fn stream() {
+    // A captured report: pad lying flat, on the cable, nothing pressed but L4 and Share.
+    let mut r = vec![0u8; REPLY_PAYLOAD];
+    r[..10].copy_from_slice(&[0xE0, 0x80, 0x7F, 0x80, 0x80, 0x2F, 0x00, 0x02, 0x00, 0xFE]);
+    r[13..15].copy_from_slice(&(-164i16).to_le_bytes());
+    r[23..25].copy_from_slice(&8192i16.to_le_bytes());
+    (r[26], r[27], r[28], r[29]) = (1, 0x0C, 1, 87);
+    r[31..34].copy_from_slice(&[0, 0xFF, 0xFF]);
+    (r[43], r[47]) = (0xC7, 0x80);
+    (r[51], r[53], r[55]) = (0x2F, 0x0A, 9);
+    let s = parse_stream_report(&r).unwrap();
+    assert_eq!((s.battery, s.charging, s.calibration_passed), (87, true, CALIBRATE_TRIGGERS));
+    assert_eq!(s.gyro[0] as f64 / GYRO_LSB_PER_DPS, -10.0);
+    assert_eq!(s.accel[2] as f64 / ACCEL_LSB_PER_G, 1.0);
+    assert_eq!((s.raw_sticks[0], s.triggers[1], s.leds[0]), (0x80C7, 0xFE, [0, 255, 255]));
+    assert!(s.extra.l4 && s.extra.share && !s.extra.m);
+    assert_eq!(s.pressed(true), vec!["A", "Share", "L4"]);
+    assert_eq!(s.pressed(false), vec!["A", "Share"]);
+    assert!(parse_stream_report(&r[..40]).is_none());
+}
+
+#[test]
+fn usb_mode() {
+    let m = UsbModeStatus { running: 4, stored: 8, forced: true, after_session: 8, xinput_type: 8 };
+    assert_eq!(parse_usb_mode_reply(&[0x22, 4, 8, 1, 8, 8, 0]), Some((0, m))); // captured 2026-12-23
+    assert_eq!(parse_usb_mode_reply(&[0x24, 1, 4, 8, 1, 8, 8]), Some((1, m)));
+    assert_eq!(parse_usb_mode_reply(&[0x06, 1]), None);
+}
+
+#[test]
+fn blocks() {
+    let base = vec![0u8; PROFILE_BYTES];
+    assert!(plan_blocks(&base, &base).is_empty());
+    let mut now = base.clone();
+    for i in [3, 57, 58, 200] {
+        now[i] = 1;
+    }
+    assert_eq!(plan_blocks(&base, &now), vec![3..58, 58..59, 200..201]);
+    let all = plan_blocks(&base, &vec![1; PROFILE_BYTES]);
+    assert_eq!((all.len(), all.iter().all(|b| b.len() <= CHUNK)), (9, true));
+}
+
+/// Firmware 2.5.5: one change per session. A whole factory-layout profile still gets through, in several sessions.
+#[test]
+fn one_change_per_session() {
+    let mut ctl = open_simulated_controller(false, 0x109B, false);
+    let mut p = ctl.read_profile(4, None).unwrap();
+    *p.at("BasicInfo").at("ProfileName") = json!("All of it");
+    *p.at("Motion").at("Tilt").at("activateBehavior") = json!(1);
+    let mut seen = Vec::new();
+    ctl.write_profile(4, &p, Some(&mut |i, n| seen.push((i, n)))).unwrap();
+    let blocks = seen.len();
+    assert!(blocks > 1 && seen == (1..=blocks).map(|i| (i, blocks)).collect::<Vec<_>>(), "{seen:?}");
+    assert_eq!(ctl.sim().unwrap().sessions() as usize, blocks);
+    assert_json(&ctl.read_profile(4, None).unwrap(), &p);
+    ctl.switch_profile(5).unwrap(); // the Shift layer; needs one more session
+    assert_eq!(ctl.sim().unwrap().sessions() as usize, blocks + 1);
+
+    // Interrupted: the error says how far it got, and writing the same profile again finishes it.
+    let mut q = p.clone();
+    *q.at("BasicInfo").at("ProfileName") = json!("Halfway");
+    *q.at("Sticks").at("Right").at("deadzone").at("endDeadzone") = json!(90);
+    *q.at("Motion").at("Aim").at("activateBehavior") = json!(0);
+    *q.at("Motion").at("Aim").at("deadzone").at("beginDeadzone") = json!(20);
+    ctl.sim_mut().unwrap().unplug_after(Some(1));
+    let e = ctl.write_profile(4, &q, None).unwrap_err().to_string();
+    assert!(e.contains("1 of 3 blocks are written"), "{e}");
+    ctl.sim_mut().unwrap().unplug_after(None);
+    ctl.renew_session().unwrap();
+    ctl.write_profile(4, &q, None).unwrap();
+    assert_json(&ctl.read_profile(4, None).unwrap(), &q);
+
+    // A lost answer: the change went through, so it is not sent again.
+    let sent = ctl.sim().unwrap().write_log().len();
+    ctl.sim_mut().unwrap().lose_next_answer();
+    let mut r = q.clone();
+    *r.at("BasicInfo").at("ProfileName") = json!("Once");
+    ctl.write_profile(4, &r, None).unwrap();
+    assert_eq!(ctl.sim().unwrap().write_log().len(), sent + 1);
+
+    // Older firmware takes everything in one session.
+    let mut old = open_simulated_controller(false, 0x109B, false);
+    old.sim_mut().unwrap().set_firmware("0251");
+    old.read_profile(4, None).unwrap();
+    old.write_profile(4, &p, None).unwrap();
+    old.switch_profile(2).unwrap();
+    assert_eq!(old.sim().unwrap().sessions(), 1);
+}
+
+#[test]
+fn calibration() {
+    let mut ctl = open_simulated_controller(false, 0x109B, false);
+    ctl.start_stream().unwrap();
+    ctl.calibrate_start(CALIBRATE_TRIGGERS).unwrap();
+    let passed = Arc::new(AtomicU8::new(0));
+    let p2 = passed.clone();
+    ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
+        if let Some(s) = parse_stream_report(&f.payload) {
+            p2.store(s.calibration_passed, Ordering::Relaxed);
+        }
+    })));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while passed.load(Ordering::Relaxed) != CALIBRATE_TRIGGERS && std::time::Instant::now() < end {
+        ctl.pump(5).unwrap();
+    }
+    assert_eq!(passed.load(Ordering::Relaxed), CALIBRATE_TRIGGERS);
+    ctl.calibrate_cancel().unwrap();
+    assert_eq!(ctl.sim().unwrap().calibrations(), 0);
+    ctl.calibrate_start(CALIBRATE_MOTION).unwrap();
+    ctl.calibrate_finish().unwrap();
+    assert_eq!(ctl.sim().unwrap().calibrations(), 1);
+}
+
 #[test]
 fn simulator() {
     let mut ctl = open_simulated_controller(false, 0x109B, false);
     assert_eq!(ctl.info().product, Product::G7Pro);
     assert_eq!(ctl.info().identity.pid, 0x109B);
-    assert_eq!(ctl.read_version().unwrap(), "0251");
+    assert_eq!(ctl.read_version().unwrap(), "0255");
     assert_eq!(ctl.read_profile_index().unwrap(), Some(1));
     ctl.switch_profile(3).unwrap();
     assert_eq!(ctl.read_profile_index().unwrap(), Some(3));
-    assert!(matches!(ctl.switch_profile(5), Err(Error::Transport(_)))); // Nexus only switches 1..4
-    assert_eq!(ctl.read_range(region::LIGHT, 0x1F6, 1, None).unwrap(), vec![0x64]);
+    assert!(matches!(ctl.switch_profile(6), Err(Error::Transport(_))));
+    assert_eq!(ctl.read_usb_mode().unwrap().unwrap().stored, 8);
+    assert!(ctl.set_usb_mode(8, 0).unwrap_err().is_refused());
+    let mut dock = ctl.read_dock().unwrap();
+    assert!(!dock.auto_on_off && dock.brightness == 25);
+    dock.auto_on_off = true;
+    ctl.write_dock(dock).unwrap();
+    assert_eq!(ctl.read_dock().unwrap(), dock);
+    assert_eq!(ctl.read_range(region::LIGHT, 0x1F6, 4, None).unwrap(), vec![1, 10, 1, 25]);
     assert_eq!(ctl.read_light(None).unwrap().len(), LIGHT_BYTES);
 
     let p = ctl.read_profile(2, None).unwrap();
@@ -246,10 +450,11 @@ fn simulator() {
     *changed.at("BasicInfo").at("motor").at("leftMotor") = json!(0);
     *changed.at("BasicInfo").at("ProfileName") = json!("FPS");
     let mut progress_calls = 0;
+    let writes_before = ctl.sim().unwrap().write_log().len();
     ctl.write_profile(2, &changed, Some(&mut |_, _| progress_calls += 1)).unwrap();
     // Small writes of the changed runs only; the first save also fills in what Nexus writes (curves, flags).
     let sim = ctl.sim().unwrap();
-    assert!(!sim.write_log().is_empty() && progress_calls == sim.write_log().len());
+    assert!(progress_calls > 0 && progress_calls == sim.write_log().len() - writes_before);
     assert!(sim.memory(2)[0x020] == 0x00 && &sim.memory(2)[..3] == b"FPS");
     assert_json(&ctl.read_profile(2, None).unwrap(), &changed);
     assert_json(&ctl.read_profile(1, None).unwrap(), &p);
@@ -260,35 +465,35 @@ fn simulator() {
     assert_json(&ctl.read_profile(2, None).unwrap(), &dz);
     assert_eq!(ctl.sim().unwrap().memory(2)[0x13F], 20);
     let mut unmapped = dz.clone();
-    *unmapped.at("BasicInfo").at("extend").at("xinputAbxyChange") = json!(true);
+    *unmapped.at("BasicInfo").at("extend").at("autoSleep") = json!(99);
     assert!(ctl.write_profile(2, &unmapped, None).unwrap_err().is_refused());
     assert!(ctl.write_profile(4, &changed, None).unwrap_err().is_refused()); // slot 4 was never read
 
     // Unsolicited "profile changed" notification reaches the frame handler.
-    let notified = Rc::new(Cell::new(0));
+    let notified = Arc::new(AtomicUsize::new(0));
     let n2 = notified.clone();
     ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
         if f.id == gip::VENDOR_REPLY && f.payload.first() == Some(&cmd::NOTIFY) {
-            n2.set(n2.get() + 1);
+            n2.fetch_add(1, Ordering::Relaxed);
         }
     })));
     ctl.sim_mut().unwrap().press_profile_button(4);
     ctl.pump(5).unwrap();
-    assert_eq!(notified.get(), 1);
+    assert_eq!(notified.load(Ordering::Relaxed), 1);
     assert_eq!(ctl.read_profile_index().unwrap(), Some(4));
 
-    let stream = Rc::new(Cell::new(0));
+    let stream = Arc::new(AtomicUsize::new(0));
     let s2 = stream.clone();
     ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
         if f.id == gip::VENDOR_REPLY && f.payload.first() == Some(&cmd::STREAM) {
-            s2.set(s2.get() + 1);
+            s2.fetch_add(1, Ordering::Relaxed);
         }
     })));
     ctl.start_stream().unwrap();
     for _ in 0..20 {
         ctl.pump(1).unwrap();
     }
-    assert!(ctl.sim().unwrap().streaming() && stream.get() > 0);
+    assert!(ctl.sim().unwrap().streaming() && stream.load(Ordering::Relaxed) > 0);
 
     ctl.rumble(0, 0, 200, 100, 300).unwrap();
     let log = ctl.sim().unwrap().rumble_log();
@@ -300,30 +505,31 @@ fn read_only() {
     let mut ctl = open_simulated_controller(true, 0x109B, false);
     assert!(ctl.info().read_only);
     assert_eq!(ctl.read_profile_index().unwrap(), Some(1)); // queries pass
-    assert_eq!(ctl.read_version().unwrap(), "0251");
+    assert_eq!(ctl.read_version().unwrap(), "0255");
     assert_json(&ctl.read_profile(1, None).unwrap(), &default_profile(Product::G7Pro));
     ctl.start_stream().unwrap(); // F2 is allowed: it changes no setting
     assert!(ctl.switch_profile(2).unwrap_err().is_refused());
     assert!(ctl.write_profile(1, &default_profile(Product::G7Pro), None).unwrap_err().is_refused());
     ctl.rumble(0, 0, 1, 1, 10).unwrap(); // vibration stores nothing, so read-only lets it through
     assert!(ctl.post(gip::VENDOR, &[cmd::WRITE_RANGE, 0x20, 0, 0, 1, 0]).unwrap_err().is_refused());
-    assert!(ctl.post(gip::VENDOR, &[0x21]).unwrap_err().is_refused()); // never answered; maybe a commit
+    assert!(ctl.post(gip::VENDOR, &[cmd::CALIBRATE, CAL_START, CALIBRATE_STICKS]).unwrap_err().is_refused());
+    assert!(ctl.read_usb_mode().unwrap().is_some() && ctl.set_usb_mode(6, 0).unwrap_err().is_refused());
     assert!(ctl.profile_writes_allowed().is_err_and(|w| !w.is_empty()));
 }
 
 #[test]
 fn input_simulation() {
     let mut ctl = open_simulated_controller(false, 0x109B, true);
-    let inputs = Rc::new(Cell::new(0));
+    let inputs = Arc::new(AtomicUsize::new(0));
     let i2 = inputs.clone();
     ctl.set_frame_handler(Some(Box::new(move |f: &Frame| {
         let mut s = InputState::default();
         if f.id == gip::INPUT && parse_input_report(&f.payload, &mut s) {
-            i2.set(i2.get() + 1);
+            i2.fetch_add(1, Ordering::Relaxed);
         }
     })));
     ctl.pump(20).unwrap();
-    assert!(inputs.get() > 0);
+    assert!(inputs.load(Ordering::Relaxed) > 0);
     assert_eq!(ctl.read_profile_index().unwrap(), Some(1)); // replies still found among input reports
 }
 
@@ -374,7 +580,7 @@ fn settings_capture_3() {
         });
         assert_eq!((b[o + 0x19], b[o + 0x1A]), (3, 0x31)); // 0x155, 0x156
     }
-    // Motion flags: Aim invert Y 0x1B3 / yaw 0x1B4, Tilt invert X 0x1D4 / Y 0x1D5.
+    // Motion flags: Aim invert Y 0x1B3 / yaw 0x1B4, Tilt invert X 0x1D4 / Y 0x1D5 (the others: codec_vendor_layout).
     let b = enc(&|q| *q.at("Motion").at("Aim").at("advanceMap").at("reverseVertical") = json!(true));
     assert_eq!(&b[0x1B2..0x1B5], [0, 1, 0]);
     let b = enc(&|q| *q.at("Motion").at("Aim").at("advanceMap").at("reverseHorizontal_Yaw") = json!(true));
@@ -391,20 +597,12 @@ fn settings_capture_3() {
     }
     let b = enc(&|q| *q.at("Motion").at("Tilt").at("orientation") = json!(1));
     assert_eq!(b[0x1C0], 1);
-    // The two flags no click confirmed are decoded but refused on write, and so is Tilt with yaw + roll.
+    // Tilt with yaw + roll does not exist in Nexus: refused.
     let mut q = p.clone();
-    *q.at("Motion").at("Aim").at("advanceMap").at("reverseHorizontal") = json!(true);
-    *q.at("Motion").at("Tilt").at("advanceMap").at("reverseHorizontal_Yaw") = json!(true);
     *q.at("Motion").at("Tilt").at("orientation") = json!(2);
-    assert_eq!(unwritable_changes(&p, &q).len(), 3);
-    let mut image = factory.clone();
-    image[0x1B2] = 1;
-    image[0x1D6] = 1;
-    let d = decode_profile(&image, Product::G7Pro).unwrap();
-    assert_eq!(d["Motion"]["Aim"]["advanceMap"]["reverseHorizontal"], json!(true));
-    assert_eq!(d["Motion"]["Tilt"]["advanceMap"]["reverseHorizontal_Yaw"], json!(true));
+    assert_eq!(unwritable_changes(&p, &q), vec!["/Motion/Tilt/orientation".to_string()]);
 
-    // Button record of A (0x079): count + target at +1/+2, "continuous trigger" at +5; labelled target codes.
+    // Button record of A: mapped + target at 0x07A, "continuous trigger" at 0x07E; labelled target codes.
     for (id, code) in [
         ("Mute", 0xE6u8), ("Shift", 0xE7), ("Camera", 0x10), ("NC", 0xFF), ("MS_MID_CLICK", 0xC9),
         ("MS_RIGHT_CLICK", 0xCA), ("MS_BUTTON4", 0xCC), ("MS_BUTTON5", 0xCB), ("MS_WHEEL_DOWN", 0xCE), ("CRO", 0x09),
