@@ -8,8 +8,8 @@
   <description>
     <p>
       A Linux-native configuration tool for the GameSir G7 Pro controller: profiles, button mapping, stick and
-      trigger response, gyro, vibration, light, dock settings, calibration and backups, over the USB cable. When it
-      is closed, the kernel driver keeps the controller working as a gamepad.
+      trigger response, gyro, vibration, light, dock settings, calibration and backups, over the USB cable or the
+      2.4 GHz dongle. When it is closed, the kernel driver keeps the controller working as a gamepad.
     </p>
     <p>Not affiliated with or endorsed by GameSir.</p>
   </description>
@@ -39,6 +39,6 @@
     <modalias>usb:v3537p*</modalias>
   </provides>
   <releases>
-    <release version="0.1.0" date="2026-12-17"/>
+    <release version="0.1.0" date="2026-12-23"/>
   </releases>
 </component>

@@ -46,15 +46,18 @@ impl GuardLink {
     /// Waits until the guard has let go of the controller. It may have to switch it to app mode first.
     pub fn ask_at(socket: &str) -> Result<Self> {
         let s = UnixStream::connect(socket).map_err(|e| {
-            format!("the 2.4 GHz dongle needs bulwark-dongle-guard.service, which is not running ({socket}: {e})")
+            format!(
+                "the 2.4 GHz dongle needs its service, which is not running: \
+                 sudo systemctl enable --now bulwark-dongle-guard.service ({socket}: {e})"
+            )
         })?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
         let mut line = String::new();
         let _ = BufReader::new(&s).read_line(&mut line);
         match line.trim() {
             READY => Ok(GuardLink(s)),
-            "" => Err("bulwark-dongle-guard.service does not answer. If it is older than this program, install it again \
-                       (packaging/install-dongle-guard.sh)"
+            "" => Err("the service of the 2.4 GHz dongle does not answer. After an update of Bulwark it has to be \
+                       restarted: sudo systemctl restart bulwark-dongle-guard.service"
                 .into()),
             why => Err(why.into()),
         }

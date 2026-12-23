@@ -9,5 +9,5 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 "$root/packaging/install.sh" "$stage" /usr
 out="$root/bulwark-$version-linux-x86_64.tar.gz"
-tar -C "$stage" -czf "$out" usr
+tar -C "$stage" --sort=name --owner=0 --group=0 -czf "$out" usr
 echo "$out"

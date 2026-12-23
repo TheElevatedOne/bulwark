@@ -1,10 +1,12 @@
 # Builds Bulwark on Arch Linux, lints it and runs every test that needs no controller: the core tests, the GUI
 # self-test on an offscreen display, the C API test, and the checks of the desktop files and completions.
+# A tag like 0.1.0 also publishes a release with the tarball; its notes are that section of CHANGELOG.md.
 name: Build
 
 on:
   push:
     branches: [main]
+    tags: ["[0-9]*"]
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +25,15 @@ jobs:
           appstream desktop-file-utils zsh fish
 
       - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml"
+            exit 1
+          fi
+          grep -qx "## $version" CHANGELOG.md || { echo "::error::CHANGELOG.md has no \"## $version\" section"; exit 1; }
 
       - uses: actions/cache@v4
         with:
@@ -78,5 +89,47 @@ jobs:
           zsh -n completions/_bulwark-cli
           fish -n completions/bulwark.fish
           fish -n completions/bulwark-cli.fish
-          packaging/install.sh "$PWD/root" /usr
-          test -x root/usr/bin/bulwark -a -f root/usr/share/applications/bulwark.desktop
+          sh -n packaging/install-dongle-guard.sh
+
+      - name: Release tarball
+        run: |
+          packaging/make-release-tarball.sh
+          tar -xzf bulwark-*-linux-x86_64.tar.gz
+          test -x usr/bin/bulwark -a -f usr/share/applications/bulwark.desktop
+          usr/bin/bulwark-cli --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bulwark-linux-x86_64
+          path: bulwark-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bulwark-linux-x86_64
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The lines between "## <tag>" and the next "## " heading.
+          awk -v v="$GITHUB_REF_NAME" '
+            /^## / { if (found) exit; if ($0 == "## " v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "Bulwark $GITHUB_REF_NAME" --notes-file release-notes.md
+          fi

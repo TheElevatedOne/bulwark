@@ -12,3 +12,9 @@ build/
 /*.jpeg
 /*.webp
 /target
+# Output of the release script and of makepkg
+/bulwark-*-linux-x86_64.tar.gz
+/aur/*/*
+!/aur/*/PKGBUILD
+!/aur/*/.SRCINFO
+!/aur/*/*.install

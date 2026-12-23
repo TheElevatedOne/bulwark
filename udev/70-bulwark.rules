@@ -8,4 +8,4 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", TAG+="uaccess"
 # The motion sensors of the virtual gamepad. systemd's own rules open only the gamepad itself to the logged-in user.
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="GameSir G7 Pro (Bulwark) Motion Sensors", TAG+="uaccess"
 
-# The 2.4 GHz dongle also needs bulwark-dongle-guard.service (root): packaging/install-dongle-guard.sh
+# The 2.4 GHz dongle also needs bulwark-dongle-guard.service, which runs as root.

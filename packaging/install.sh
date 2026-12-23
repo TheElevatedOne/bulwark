@@ -28,6 +28,10 @@ install -Dm644 "$root/data/bulwark.svg" "$d/share/icons/hicolor/scalable/apps/bu
 for size in 16 24 32; do # simplified drawing for small sizes
     install -Dm644 "$root/data/bulwark-small.svg" "$d/share/icons/hicolor/${size}x${size}/apps/bulwark.svg"
 done
+for doc in README.md CHANGELOG.md REBUILD.md; do
+    install -Dm644 "$root/$doc" "$d/share/doc/bulwark/$doc"
+done
+install -Dm644 "$root/LICENSE" "$d/share/licenses/bulwark/LICENSE"
 for app in bulwark bulwark-cli; do
     install -Dm644 "$root/completions/$app.bash" "$d/share/bash-completion/completions/$app"
     install -Dm644 "$root/completions/_$app" "$d/share/zsh/site-functions/_$app"

@@ -1,13 +1,13 @@
 # Bulwark
 
-![Static Badge](https://img.shields.io/badge/CLAUDE-VIBECODED?style=for-the-badge&logo=claude&label=VIBECODED&labelColor=%23333333&color=%23de7356)
+![Static Badge](https://img.shields.io/badge/CLAUDE-VIBECODED?style=for-the-badge&logo=claude&label=VIBECODED&labelColor=%23333333&color=%23de7356) [![AUR Version](https://img.shields.io/aur/version/bulwark-bin?style=for-the-badge&logo=archlinux)](https://aur.archlinux.org/packages/bulwark-bin) [![AUR Version](https://img.shields.io/aur/version/bulwark-git?style=for-the-badge&logo=archlinux)](https://aur.archlinux.org/packages/bulwark-git)
 
 <p align="center"><img src="data/bulwark.svg" alt="Bulwark icon: a shield with a D-pad cross" width="128"></p>
 
 A Linux configuration tool for the **GameSir G7 Pro** controller: profiles, button mapping, stick and trigger
-response, gyro, vibration, light, dock settings, calibration and backups, over the USB cable. It was rebuilt from
-scratch by reverse engineering the vendor's Windows app and its USB traffic; protocol and memory layout are documented
-in [REBUILD.md](REBUILD.md).
+response, gyro, vibration, light, dock settings, calibration and backups, over the USB cable or the 2.4 GHz dongle. It
+was rebuilt from scratch by reverse engineering the vendor's Windows app and its USB traffic; protocol and memory layout
+are documented in [REBUILD.md](REBUILD.md).
 
 ![Bulwark's home page with the controller drawing, profile name and polling rate](docs/screenshots/home.png)
 
@@ -62,7 +62,27 @@ the controller only accepts from its own buttons (hold View + X for 3 seconds).
 
 ## Install
 
-There are no packages yet. Build it from source.
+### Arch Linux (AUR)
+
+| Package | Installs |
+|---|---|
+| [bulwark-bin](https://aur.archlinux.org/packages/bulwark-bin) | the latest release, prebuilt |
+| [bulwark-git](https://aur.archlinux.org/packages/bulwark-git) | a build of the current `main` branch |
+
+```sh
+yay -S bulwark-bin
+sudo systemctl enable --now bulwark-dongle-guard.service   # only for the 2.4 GHz dongle
+```
+
+### Release tarball
+
+The [releases](https://github.com/TheElevatedOne/bulwark/releases) have an x86_64 tarball laid out for `/`, built on Arch
+Linux. An older distribution may lack its versions of glibc and GTK; build Bulwark yourself there.
+
+```sh
+sudo tar -C / --no-same-owner --no-overwrite-dir -xzf bulwark-0.1.0-linux-x86_64.tar.gz
+sudo udevadm control --reload && sudo udevadm trigger
+```
 
 ### Building
 
@@ -71,7 +91,7 @@ Requirements: Rust 1.80, GTK 4.12, libusb 1.0 or newer.
 ```sh
 # Arch: sudo pacman -S rust gtk4 libusb
 cargo build --release
-sudo packaging/install.sh "" /usr     # programs, library, udev rule, desktop entry, completions
+sudo packaging/install.sh "" /usr     # programs, library, udev rule, dongle service, completions
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
@@ -125,16 +145,12 @@ back to the kernel driver.
 
 ## 2.4 GHz dongle
 
-Without anything extra the dongle is a plain gamepad: no vibration, no paddles, no gyro. The root service
-`bulwark-dongle-guard.service` changes that:
+Without anything extra the dongle is a plain gamepad: no vibration, no paddles, no gyro. A root service changes that. It
+is installed with Bulwark, but switched off:
 
 ```sh
-cargo build --release -p bulwark-cli
-sudo packaging/install-dongle-guard.sh
+sudo systemctl enable --now bulwark-dongle-guard.service
 ```
-
-If you installed with `packaging/install.sh`, the service is there already:
-`sudo systemctl enable --now bulwark-dongle-guard.service`.
 
 As soon as the controller links, the service switches it to app mode and is its gamepad: the same virtual gamepad as
 from [`bulwark-cli bridge`](#back-paddles-and-gyro-for-games), with vibration, paddles, M, Share and gyro. Bulwark and
@@ -147,6 +163,9 @@ input reports per second at a polling rate of 250 Hz, and about 240 at 1000 Hz.
 
 The service needs root to reserve the USB port of the dongle, wherever it is plugged in. Otherwise the `xone` driver
 binds the dongle's app mode and resets it, which starts the dongle over, and the two loop for ever.
+
+To run the service from a source tree without installing Bulwark, use `cargo build --release -p bulwark-cli` and
+`sudo packaging/install-dongle-guard.sh`; with `--remove` it takes away again what it installed.
 
 ## Library
 
